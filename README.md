@@ -4,36 +4,18 @@
 [![CodeQL](https://github.com/kvnlnk/yazio-butler-mcp/actions/workflows/codeql.yml/badge.svg)](https://github.com/kvnlnk/yazio-butler-mcp/actions/workflows/codeql.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-256b55)](LICENSE)
 
-Ask Hermes how many calories you have logged today, log a meal in one batch and undo it if you change your mind. YAZIO Butler is a self-hosted **Model Context Protocol (MCP) server** written in Rust. It runs alongside your assistant over stdio, with one account per installation.
+Ask Hermes to log a snack, check your daily totals or undo an entry. YAZIO Butler is a self-hosted **Model Context Protocol (MCP) server** written in Rust. It runs alongside your assistant over stdio. You stay in the chat and confirm each change before Butler sends it to your diary.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/showcase/chat-dark.gif">
+  <img src="assets/showcase/chat-light.gif" alt="In a chat with Hermes, the user confirms adding 150 g of plain skyr. The daily total rises from 369 to 463.5 kcal. The user asks to undo the snack, confirms again and returns to 369 kcal.">
+</picture>
+
+<sub>Illustrated chat using the offline demo. The wording and confirmation controls depend on your MCP client.</sub>
 
 **Try it offline.** The demo needs no account. Live support uses the unofficial YAZIO v15 API and is still experimental. The HTTP adapter has been tested with synthetic responses. [Live verification](https://github.com/kvnlnk/yazio-butler-mcp/issues/1) and [Hermes verification](https://github.com/kvnlnk/yazio-butler-mcp/issues/2) are open.
 
 [Quick start](#quick-start) · [Hermes setup](docs/hermes.md) · [Tool reference](docs/tools.md) · [Privacy](SECURITY.md) · [Roadmap](https://github.com/kvnlnk/yazio-butler-mcp/milestones)
-
-## A snack, from message to diary
-
-> **You** · How much protein have I logged today?  
-> **Hermes** · So far you have logged 14.7 g of protein and 369 kcal.
->
-> **You** · Add 150 g of plain skyr as a snack.
-
-Butler looks up the product and asks the client to show a confirmation form. This example uses the built-in diary.
-
-```text
-Add these items (offline demo)?
-2026-12-17 · Snack
-• 150 g — Skyr Natur
-94 kcal · 16.5 g protein
-
-Confirm this exact change?   [Yes]  [No]
-```
-
-> **You** · Yes. How much protein do I have left today?  
-> **Hermes** · You have 93.85 g left toward your 125 g target.
->
-> **You** · I shared that snack. Undo the whole entry.
-
-Undo asks again and checks the recorded entries against the diary before removing them. The conversation above illustrates the flow. Your client controls the wording and layout. The demo rounds displayed calories and keeps unrounded amounts for totals.
 
 ## Quick start
 
@@ -63,7 +45,13 @@ mcp_servers:
       enabled: true
 ```
 
-Restart Hermes and ask *“What are my totals today?”* For an ambiguous search, try *“Which milk products can you find?”* The demo resets whenever the server restarts.
+Restart Hermes and try the conversation above.
+
+1. Ask *“How much have I logged today?”* The sample diary starts at 369 kcal.
+2. Say *“Add 150 g of plain skyr as a snack.”* Check the product and quantity, then confirm. The total rises to 463.5 kcal. The preview rounds calories for display.
+3. Say *“Undo that snack.”* Confirm the removal to return to 369 kcal.
+
+The demo resets whenever the server restarts.
 
 ## Four tools
 
