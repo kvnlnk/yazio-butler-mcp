@@ -8,7 +8,7 @@ Ask Hermes to log a snack, check your daily totals or undo an entry. YAZIO Butle
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/showcase/chat-dark.gif">
-  <img src="assets/showcase/chat-light.gif" alt="In a chat with Hermes, the user confirms adding 150 g of plain skyr. The daily total rises from 369 to 463.5 kcal. The user asks to undo the snack, confirms again and returns to 369 kcal.">
+  <img src="assets/showcase/chat-light.gif" alt="In a chat with Hermes, the user confirms adding 150 g of plain skyr. Hermes shows 463.5 kcal logged and compares calories, protein, carbs and fat with the daily goals. The user asks to undo the snack, confirms again and returns to 369 kcal.">
 </picture>
 
 <sub>Illustrated chat using the offline demo. The wording and confirmation controls depend on your MCP client.</sub>
@@ -49,7 +49,8 @@ Restart Hermes and try the conversation above.
 
 1. Ask *“How much have I logged today?”* The sample diary starts at 369 kcal.
 2. Say *“Add 150 g of plain skyr as a snack.”* Check the product and quantity, then confirm. The total rises to 463.5 kcal. The preview rounds calories for display.
-3. Say *“Undo that snack.”* Confirm the removal to return to 369 kcal.
+3. Ask *“Show me today’s stats.”* Hermes compares calories, protein, carbs and fat with your daily goals. You have 1,536.5 kcal and 93.85 g of protein left.
+4. Say *“Undo that snack.”* Confirm the removal to return to 369 kcal.
 
 The demo resets whenever the server restarts.
 
