@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/core", "crates/yazio", "crates/butler"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kvnlnk/yazio-butler-mcp"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+butler-core = { path = "crates/core" }
+butler-yazio = { path = "crates/yazio" }
+async-trait = "0.1"
+jiff = { version = "0.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros","rt-multi-thread","time","io-std"] }
+uuid = { version = "1", features = ["v4","serde"] }

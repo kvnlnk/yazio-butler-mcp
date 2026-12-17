@@ -1,0 +1,249 @@
+//! YAZIO's JSON shapes and their validated conversion to diary types.
+use butler_core::{Day, DiaryError, Entry, Meal, Nutrition, Unit};
+use jiff::civil::{Date, DateTime};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::MAX_AMOUNT;
+
+const DATE_TIME: &str = "%Y-%m-%d %H:%M:%S";
+
+/// Upper bounds per 1 g/ml. Pure fat has 9 kcal and 1 g of fat per gram; the slack covers dense
+/// liquids and sloppy user-made products, while values that are really per 100 g still stand out.
+const MAX_KCAL_PER_UNIT: f64 = 20.0;
+const MAX_MACRO_PER_UNIT: f64 = 2.0;
+
+#[derive(Deserialize)]
+struct Nutrients {
+    #[serde(rename = "energy.energy")]
+    kcal: f64,
+    #[serde(rename = "nutrient.protein")]
+    protein: f64,
+    #[serde(rename = "nutrient.carb")]
+    carbs: f64,
+    #[serde(rename = "nutrient.fat")]
+    fat: f64,
+}
+
+impl Nutrients {
+    fn totals(&self) -> Result<Nutrition, DiaryError> {
+        let values = [self.kcal, self.protein, self.carbs, self.fat];
+        check(
+            values
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0),
+        )?;
+        Ok(Nutrition {
+            kcal: self.kcal,
+            protein_g: self.protein,
+            carbs_g: self.carbs,
+            fat_g: self.fat,
+        })
+    }
+
+    /// Product nutrients are stored per single gram or millilitre.
+    fn per_100(&self) -> Result<Nutrition, DiaryError> {
+        let per_unit = self.totals()?;
+        check(
+            per_unit.kcal <= MAX_KCAL_PER_UNIT
+                && [per_unit.protein_g, per_unit.carbs_g, per_unit.fat_g]
+                    .iter()
+                    .all(|grams| *grams <= MAX_MACRO_PER_UNIT),
+        )?;
+        Ok(Nutrition {
+            kcal: per_unit.kcal * 100.0,
+            protein_g: per_unit.protein_g * 100.0,
+            carbs_g: per_unit.carbs_g * 100.0,
+            fat_g: per_unit.fat_g * 100.0,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DailySummary {
+    water_intake: Option<f64>,
+    goals: Option<Nutrients>,
+    meals: Meals,
+}
+
+#[derive(Deserialize)]
+struct Meals {
+    breakfast: MealSummary,
+    lunch: MealSummary,
+    dinner: MealSummary,
+    snack: MealSummary,
+}
+
+#[derive(Deserialize)]
+struct MealSummary {
+    nutrients: Nutrients,
+}
+
+impl DailySummary {
+    pub fn into_day(self, date: Date) -> Result<Day, DiaryError> {
+        let Meals {
+            breakfast,
+            lunch,
+            dinner,
+            snack,
+        } = self.meals;
+        let mut consumed = Nutrition::default();
+        for meal in [breakfast, lunch, dinner, snack] {
+            let meal = meal.nutrients.totals()?;
+            consumed.kcal += meal.kcal;
+            consumed.protein_g += meal.protein_g;
+            consumed.carbs_g += meal.carbs_g;
+            consumed.fat_g += meal.fat_g;
+        }
+        Ok(Day {
+            date,
+            consumed,
+            goal: self.goals.map(|goals| goals.totals()).transpose()?,
+            water_ml: self.water_intake.map(whole_millilitres).transpose()?,
+        })
+    }
+}
+
+fn whole_millilitres(value: f64) -> Result<u32, DiaryError> {
+    check((0.0..=f64::from(u32::MAX)).contains(&value))?;
+    Ok(value.round() as u32)
+}
+
+#[derive(Deserialize)]
+pub struct Product {
+    name: String,
+    producer: Option<String>,
+    base_unit: Unit,
+    nutrients: Nutrients,
+}
+
+impl Product {
+    pub fn into_product(self, id: Uuid) -> Result<butler_core::Product, DiaryError> {
+        let name = non_blank(&self.name).ok_or(DiaryError::InvalidResponse)?;
+        check(!id.is_nil())?;
+        Ok(butler_core::Product {
+            id,
+            name,
+            brand: self.producer.as_deref().and_then(non_blank),
+            unit: self.base_unit,
+            per_100: self.nutrients.per_100()?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchHit {
+    product_id: Uuid,
+    #[serde(flatten)]
+    product: Product,
+}
+
+/// Converts up to `limit` hits. The food database is crowd-sourced, so single bad records are
+/// skipped; if no record is usable, the format itself is probably not what we expect.
+pub fn search_results(
+    hits: Vec<Value>,
+    limit: usize,
+) -> Result<Vec<butler_core::Product>, DiaryError> {
+    let had_hits = !hits.is_empty();
+    let products: Vec<_> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let hit: SearchHit = serde_json::from_value(hit).ok()?;
+            hit.product.into_product(hit.product_id).ok()
+        })
+        .take(limit)
+        .collect();
+    check(!had_hits || !products.is_empty())?;
+    Ok(products)
+}
+
+#[derive(Deserialize)]
+pub struct ConsumedItems {
+    products: Vec<ConsumedProduct>,
+}
+
+#[derive(Deserialize)]
+struct ConsumedProduct {
+    id: Uuid,
+    product_id: Uuid,
+    date: String,
+    daytime: Meal,
+    amount: f64,
+}
+
+impl ConsumedItems {
+    pub fn into_entries(self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+        self.products
+            .into_iter()
+            .map(|item| item.into_entry(date))
+            .collect()
+    }
+}
+
+impl ConsumedProduct {
+    fn into_entry(self, date: Date) -> Result<Entry, DiaryError> {
+        let consumed_at =
+            DateTime::strptime(DATE_TIME, &self.date).map_err(|_| DiaryError::InvalidResponse)?;
+        check(consumed_at.date() == date && (0.0..=MAX_AMOUNT).contains(&self.amount))?;
+        Ok(Entry {
+            id: self.id,
+            product_id: self.product_id,
+            amount: self.amount,
+            meal: self.daytime,
+            date,
+        })
+    }
+}
+
+/// Body for adding entries. YAZIO expects all three lists, even when empty.
+#[derive(Serialize)]
+pub struct NewItems {
+    products: Vec<NewProduct>,
+    recipe_portions: [(); 0],
+    simple_products: [(); 0],
+}
+
+#[derive(Serialize)]
+struct NewProduct {
+    id: Uuid,
+    product_id: Uuid,
+    /// Local wall-clock time. [`Entry`] has no time of day, so this is always midnight.
+    date: String,
+    daytime: Meal,
+    amount: f64,
+    /// Always null: amounts are given in the base unit, not in named servings.
+    serving: Option<String>,
+    serving_quantity: Option<f64>,
+}
+
+impl NewItems {
+    pub fn new(entries: &[Entry]) -> Self {
+        let products = entries
+            .iter()
+            .map(|entry| NewProduct {
+                id: entry.id,
+                product_id: entry.product_id,
+                date: format!("{} 00:00:00", entry.date),
+                daytime: entry.meal,
+                amount: entry.amount,
+                serving: None,
+                serving_quantity: None,
+            })
+            .collect();
+        Self {
+            products,
+            recipe_portions: [],
+            simple_products: [],
+        }
+    }
+}
+
+fn check(valid: bool) -> Result<(), DiaryError> {
+    valid.then_some(()).ok_or(DiaryError::InvalidResponse)
+}
+
+fn non_blank(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}

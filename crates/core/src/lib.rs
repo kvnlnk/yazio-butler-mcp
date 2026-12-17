@@ -1,0 +1,81 @@
+//! Shared food diary types. Amounts are in the product's base unit.
+use async_trait::async_trait;
+use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Unit {
+    G,
+    Ml,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Meal {
+    Breakfast,
+    Lunch,
+    Dinner,
+    Snack,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Nutrition {
+    pub kcal: f64,
+    pub protein_g: f64,
+    pub carbs_g: f64,
+    pub fat_g: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Product {
+    pub id: Uuid,
+    pub name: String,
+    pub brand: Option<String>,
+    pub unit: Unit,
+    pub per_100: Nutrition,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Entry {
+    pub id: Uuid,
+    pub product_id: Uuid,
+    pub amount: f64,
+    pub meal: Meal,
+    pub date: Date,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Day {
+    pub date: Date,
+    pub consumed: Nutrition,
+    pub goal: Option<Nutrition>,
+    pub water_ml: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DiaryError {
+    #[error("authentication failed")]
+    Authentication,
+    #[error("diary unavailable")]
+    Unavailable,
+    #[error("unexpected diary response")]
+    InvalidResponse,
+    #[error("product not found")]
+    NotFound,
+    #[error("request rejected")]
+    Rejected,
+}
+
+#[async_trait]
+pub trait Diary: Send + Sync {
+    async fn day(&self, date: Date) -> Result<Day, DiaryError>;
+    async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError>;
+    async fn product(&self, id: Uuid) -> Result<Product, DiaryError>;
+    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError>;
+    async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError>;
+    async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
+}
+pub mod demo;
+pub mod preview;

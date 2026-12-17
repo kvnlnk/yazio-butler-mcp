@@ -1,0 +1,182 @@
+//! [`Diary`] adapter for the unofficial YAZIO v15 HTTP API.
+//!
+//! The API is undocumented, so every response is validated before it is used. Writes are sent at
+//! most once: after [`DiaryError::Unavailable`] or [`DiaryError::InvalidResponse`] the outcome is
+//! unknown, and callers should read the diary before trying again.
+mod http;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::collections::HashSet;
+
+use async_trait::async_trait;
+use butler_core::{Day, Diary, DiaryError, Entry, Product};
+use jiff::civil::Date;
+use reqwest::Method;
+use uuid::Uuid;
+
+use http::{Credentials, Http};
+
+const BASE_URL: &str = "https://yzapi.yazio.com";
+const CONSUMED_ITEMS: &str = "/user/consumed-items";
+
+const MAX_SEARCH_RESULTS: usize = 20;
+const MAX_QUERY_CHARS: usize = 200;
+const MAX_BATCH: usize = 100;
+/// Largest amount of a single entry, in g or ml.
+const MAX_AMOUNT: f64 = 100_000.0;
+
+/// A signed-in YAZIO user's diary. Logs in lazily, on the first request.
+#[derive(Debug)]
+pub struct Yazio {
+    http: Http,
+    country: String,
+    locale: String,
+}
+
+impl Yazio {
+    /// Creates a client without contacting YAZIO.
+    ///
+    /// `country` is an uppercase ISO 3166 code such as `DE`, `locale` has the form `de_DE`. Both
+    /// select the food database to search. Returns [`DiaryError::Rejected`] for blank credentials
+    /// or a malformed region.
+    pub fn new(
+        username: String,
+        password: String,
+        client_id: String,
+        client_secret: String,
+        country: String,
+        locale: String,
+    ) -> Result<Self, DiaryError> {
+        Self::with_base_url(
+            BASE_URL,
+            username,
+            password,
+            client_id,
+            client_secret,
+            country,
+            locale,
+        )
+    }
+
+    fn with_base_url(
+        base_url: &str,
+        username: String,
+        password: String,
+        client_id: String,
+        client_secret: String,
+        country: String,
+        locale: String,
+    ) -> Result<Self, DiaryError> {
+        let credentials = Credentials {
+            username,
+            password,
+            client_id,
+            client_secret,
+        };
+        ensure(credentials.are_present() && is_country(&country) && is_locale(&locale))?;
+        Ok(Self {
+            http: Http::new(base_url, credentials)?,
+            country,
+            locale,
+        })
+    }
+}
+
+#[async_trait]
+impl Diary for Yazio {
+    async fn day(&self, date: Date) -> Result<Day, DiaryError> {
+        let query = [("date", date_query(date)?)];
+        let summary: wire::DailySummary =
+            self.http.get("/user/widgets/daily-summary", &query).await?;
+        summary.into_day(date)
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError> {
+        let query = query.trim();
+        ensure(
+            !query.is_empty()
+                && query.chars().count() <= MAX_QUERY_CHARS
+                && !query.contains(char::is_control),
+        )?;
+        let query = [
+            ("query", query.to_owned()),
+            ("countries", self.country.clone()),
+            ("locales", self.locale.clone()),
+        ];
+        let hits = self.http.get("/products/search", &query).await?;
+        wire::search_results(hits, MAX_SEARCH_RESULTS)
+    }
+
+    async fn product(&self, id: Uuid) -> Result<Product, DiaryError> {
+        ensure(!id.is_nil())?;
+        let product: wire::Product = self.http.find(&format!("/products/{id}")).await?;
+        product.into_product(id)
+    }
+
+    /// Lists product entries only. Recipe portions and quick entries have no product, so [`Entry`]
+    /// cannot represent them; they still count towards [`Diary::day`].
+    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+        let query = [("date", date_query(date)?)];
+        let items: wire::ConsumedItems = self.http.get(CONSUMED_ITEMS, &query).await?;
+        items.into_entries(date)
+    }
+
+    async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        ensure(is_valid_batch(entries.iter().map(|entry| entry.id)))?;
+        ensure(entries.iter().all(is_valid_entry))?;
+        let body = wire::NewItems::new(entries);
+        self.http.write(Method::POST, CONSUMED_ITEMS, &body).await
+    }
+
+    async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ensure(is_valid_batch(ids.iter().copied()))?;
+        self.http.write(Method::DELETE, CONSUMED_ITEMS, ids).await
+    }
+}
+
+/// Rejects invalid caller input before anything is sent.
+fn ensure(valid: bool) -> Result<(), DiaryError> {
+    valid.then_some(()).ok_or(DiaryError::Rejected)
+}
+
+fn is_country(value: &str) -> bool {
+    value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
+fn is_locale(value: &str) -> bool {
+    value.split_once('_').is_some_and(|(language, country)| {
+        language.len() == 2
+            && language.bytes().all(|byte| byte.is_ascii_lowercase())
+            && is_country(country)
+    })
+}
+
+/// Years outside four digits do not format as `YYYY-MM-DD`.
+fn is_valid_date(date: Date) -> bool {
+    (1..=9999).contains(&date.year())
+}
+
+fn date_query(date: Date) -> Result<String, DiaryError> {
+    ensure(is_valid_date(date))?;
+    Ok(date.to_string())
+}
+
+fn is_valid_batch(ids: impl ExactSizeIterator<Item = Uuid>) -> bool {
+    let mut seen = HashSet::new();
+    ids.len() <= MAX_BATCH && { ids }.all(|id| !id.is_nil() && seen.insert(id))
+}
+
+fn is_valid_entry(entry: &Entry) -> bool {
+    !entry.product_id.is_nil()
+        && entry.amount > 0.0
+        && entry.amount <= MAX_AMOUNT
+        && is_valid_date(entry.date)
+}

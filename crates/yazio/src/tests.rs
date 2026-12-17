@@ -1,0 +1,738 @@
+//! Exercises the adapter against a local mock server; nothing here reaches YAZIO.
+use std::time::Duration;
+
+use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
+use jiff::civil::Date;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::{MAX_BATCH, MAX_SEARCH_RESULTS, Yazio};
+
+const PRODUCT: Uuid = Uuid::from_u128(0x10);
+const ENTRY: Uuid = Uuid::from_u128(0x20);
+
+fn date() -> Date {
+    Date::new(2026, 12, 17).unwrap()
+}
+
+fn entry(id: u128) -> Entry {
+    Entry {
+        id: Uuid::from_u128(id),
+        product_id: PRODUCT,
+        amount: 150.0,
+        meal: Meal::Lunch,
+        date: date(),
+    }
+}
+
+fn client(server: &MockServer) -> Yazio {
+    Yazio::with_base_url(
+        &server.uri(),
+        "user@example.com".into(),
+        "hunter2".into(),
+        "client-id".into(),
+        "client-secret".into(),
+        "DE".into(),
+        "de_DE".into(),
+    )
+    .unwrap()
+}
+
+fn token(n: u32, expires_in: u64) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "token_type": "bearer",
+        "access_token": format!("access-{n}"),
+        "refresh_token": format!("refresh-{n}"),
+        "expires_in": expires_in,
+    }))
+}
+
+async fn mock_grant(server: &MockServer, grant: Value, response: ResponseTemplate, calls: u64) {
+    Mock::given(method("POST"))
+        .and(path("/v15/oauth/token"))
+        .and(body_partial_json(grant))
+        .respond_with(response)
+        .expect(calls)
+        .mount(server)
+        .await;
+}
+
+async fn signed_in() -> (MockServer, Yazio) {
+    let server = MockServer::start().await;
+    mock_login(&server).await;
+    let yazio = client(&server);
+    (server, yazio)
+}
+
+async fn mock_login(server: &MockServer) {
+    Mock::given(path("/v15/oauth/token"))
+        .respond_with(token(1, 3600))
+        .mount(server)
+        .await;
+}
+
+async fn mock_get(server: &MockServer, route: &str, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/v15{route}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+async fn mock_status(server: &MockServer, verb: &str, status: u16, calls: u64) {
+    Mock::given(method(verb))
+        .and(path("/v15/user/consumed-items"))
+        .respond_with(ResponseTemplate::new(status).set_body_string("hunter2"))
+        .expect(calls)
+        .mount(server)
+        .await;
+}
+
+fn no_items() -> Value {
+    json!({"products": [], "recipe_portions": [], "simple_products": []})
+}
+
+fn nutrients(kcal: f64, protein: f64, carbs: f64, fat: f64) -> Value {
+    json!({
+        "energy.energy": kcal,
+        "nutrient.protein": protein,
+        "nutrient.carb": carbs,
+        "nutrient.fat": fat,
+    })
+}
+
+fn hit(n: u128) -> Value {
+    json!({
+        "product_id": Uuid::from_u128(n),
+        "name": "Skyr",
+        "producer": "Dairy",
+        "base_unit": "g",
+        "nutrients": nutrients(0.5, 0.25, 0.125, 0.0),
+        "score": 1,
+    })
+}
+
+fn summary() -> Value {
+    let meal = json!({"energy_goal": 500, "nutrients": nutrients(100.0, 10.0, 20.0, 5.0)});
+    json!({
+        "water_intake": 750,
+        "goals": nutrients(2000.0, 120.0, 200.0, 70.0),
+        "meals": {"breakfast": meal, "lunch": meal, "dinner": meal, "snack": meal},
+    })
+}
+
+// --- Configuration ---
+
+#[test]
+fn rejects_invalid_configuration() {
+    let build = |values: [&str; 6]| {
+        let [user, password, id, secret, country, locale] = values.map(String::from);
+        Yazio::new(user, password, id, secret, country, locale)
+    };
+    let valid = ["user", "password", "id", "secret", "DE", "de_DE"];
+    assert!(build(valid).is_ok());
+
+    for (index, value) in [
+        (0, ""),
+        (1, " "),
+        (2, ""),
+        (3, ""),
+        (4, "Germany"),
+        (4, "de"),
+        (5, "de-DE"),
+        (5, "german"),
+        (5, "de_DE,en_US"),
+    ] {
+        let mut values = valid;
+        values[index] = value;
+        assert_eq!(
+            build(values).unwrap_err(),
+            DiaryError::Rejected,
+            "{index}: {value:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn debug_output_hides_credentials_and_tokens() {
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/user/consumed-items", no_items()).await;
+    yazio.entries(date()).await.unwrap();
+
+    let debug = format!("{yazio:?}");
+    for secret in [
+        "user@example.com",
+        "hunter2",
+        "client-id",
+        "client-secret",
+        "access-1",
+        "refresh-1",
+    ] {
+        assert!(!debug.contains(secret), "leaked {secret}");
+    }
+}
+
+// --- Authentication ---
+
+#[tokio::test]
+async fn concurrent_requests_share_one_password_login() {
+    let server = MockServer::start().await;
+    let login = json!({
+        "grant_type": "password",
+        "username": "user@example.com",
+        "password": "hunter2",
+        "client_id": "client-id",
+        "client_secret": "client-secret",
+    });
+    mock_grant(&server, login, token(1, 3600), 1).await;
+    Mock::given(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(no_items()))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let yazio = client(&server);
+    let (a, b, c) = tokio::join!(
+        yazio.entries(date()),
+        yazio.entries(date()),
+        yazio.entries(date())
+    );
+    assert!(a.is_ok() && b.is_ok() && c.is_ok());
+}
+
+#[tokio::test]
+async fn expired_token_is_refreshed() {
+    let server = MockServer::start().await;
+    mock_grant(&server, json!({"grant_type": "password"}), token(1, 1), 1).await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token", "refresh_token": "refresh-1"}),
+        token(2, 3600),
+        1,
+    )
+    .await;
+    mock_get(&server, "/user/consumed-items", no_items()).await;
+
+    let yazio = client(&server);
+    for _ in 0..3 {
+        yazio.entries(date()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejected_refresh_falls_back_to_password() {
+    let server = MockServer::start().await;
+    mock_grant(&server, json!({"grant_type": "password"}), token(1, 1), 2).await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token"}),
+        ResponseTemplate::new(400),
+        1,
+    )
+    .await;
+    mock_get(&server, "/user/consumed-items", no_items()).await;
+
+    let yazio = client(&server);
+    yazio.entries(date()).await.unwrap();
+    yazio.entries(date()).await.unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_refresh_does_not_resend_the_password() {
+    let server = MockServer::start().await;
+    mock_grant(&server, json!({"grant_type": "password"}), token(1, 1), 1).await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token"}),
+        ResponseTemplate::new(503),
+        1,
+    )
+    .await;
+    mock_get(&server, "/user/consumed-items", no_items()).await;
+
+    let yazio = client(&server);
+    yazio.entries(date()).await.unwrap();
+    assert_eq!(yazio.entries(date()).await, Err(DiaryError::Unavailable));
+}
+
+#[tokio::test]
+async fn wrong_password_is_an_authentication_error() {
+    let server = MockServer::start().await;
+    mock_grant(&server, json!({}), ResponseTemplate::new(400), 1).await;
+    assert_eq!(
+        client(&server).day(date()).await,
+        Err(DiaryError::Authentication)
+    );
+}
+
+#[tokio::test]
+async fn malformed_tokens_are_rejected() {
+    for (field, value) in [
+        ("access_token", json!("")),
+        ("access_token", json!("line\nbreak")),
+        ("token_type", json!("mac")),
+        ("expires_in", json!(0)),
+        ("refresh_token", json!(null)),
+    ] {
+        let server = MockServer::start().await;
+        let mut body = json!({
+            "token_type": "bearer", "access_token": "a", "refresh_token": "r", "expires_in": 3600,
+        });
+        body[field] = value;
+        mock_grant(
+            &server,
+            json!({}),
+            ResponseTemplate::new(200).set_body_json(body),
+            1,
+        )
+        .await;
+        assert_eq!(
+            client(&server).day(date()).await,
+            Err(DiaryError::InvalidResponse),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoked_token_is_renewed_once_for_reads() {
+    let server = MockServer::start().await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "password"}),
+        token(1, 3600),
+        1,
+    )
+    .await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token"}),
+        token(2, 3600),
+        1,
+    )
+    .await;
+    mock_status(&server, "GET", 401, 2).await;
+    assert_eq!(
+        client(&server).entries(date()).await,
+        Err(DiaryError::Authentication)
+    );
+}
+
+#[tokio::test]
+async fn read_succeeds_with_the_renewed_token() {
+    let server = MockServer::start().await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "password"}),
+        token(1, 3600),
+        1,
+    )
+    .await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token"}),
+        token(2, 3600),
+        1,
+    )
+    .await;
+    Mock::given(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(header("authorization", "Bearer access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(no_items()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(client(&server).entries(date()).await, Ok(vec![]));
+}
+
+// --- Reads ---
+
+#[tokio::test]
+async fn day_sums_meals_and_keeps_goals_and_water() {
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("GET"))
+        .and(path("/v15/user/widgets/daily-summary"))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(summary()))
+        .mount(&server)
+        .await;
+
+    let day = yazio.day(date()).await.unwrap();
+    assert_eq!(day.date, date());
+    assert_eq!(
+        day.consumed,
+        Nutrition {
+            kcal: 400.0,
+            protein_g: 40.0,
+            carbs_g: 80.0,
+            fat_g: 20.0
+        }
+    );
+    assert_eq!(
+        day.goal,
+        Some(Nutrition {
+            kcal: 2000.0,
+            protein_g: 120.0,
+            carbs_g: 200.0,
+            fat_g: 70.0
+        })
+    );
+    assert_eq!(day.water_ml, Some(750));
+}
+
+#[tokio::test]
+async fn missing_endpoint_is_not_a_missing_product() {
+    let (_server, yazio) = signed_in().await;
+    assert_eq!(yazio.day(date()).await, Err(DiaryError::Rejected));
+}
+
+#[tokio::test]
+async fn day_allows_missing_goals_and_water_but_not_bad_numbers() {
+    let (server, yazio) = signed_in().await;
+    let mut body = summary();
+    body["goals"] = Value::Null;
+    body["water_intake"] = Value::Null;
+    mock_get(&server, "/user/widgets/daily-summary", body).await;
+    let day = yazio.day(date()).await.unwrap();
+    assert_eq!((day.goal, day.water_ml), (None, None));
+
+    for (pointer, value) in [
+        ("/water_intake", json!(-1)),
+        ("/goals/energy.energy", json!(-1)),
+        ("/meals/lunch/nutrients/nutrient.fat", json!("many")),
+        ("/meals", json!({})),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let mut body = summary();
+        *body.pointer_mut(pointer).unwrap() = value;
+        mock_get(&server, "/user/widgets/daily-summary", body).await;
+        assert_eq!(
+            yazio.day(date()).await,
+            Err(DiaryError::InvalidResponse),
+            "{pointer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn product_converts_per_unit_values_to_per_100() {
+    let (server, yazio) = signed_in().await;
+    let body = json!({
+        "name": "Oat drink", "producer": "", "base_unit": "ml",
+        "nutrients": nutrients(0.5, 0.25, 0.125, 0.0),
+    });
+    mock_get(&server, &format!("/products/{PRODUCT}"), body).await;
+
+    let product = yazio.product(PRODUCT).await.unwrap();
+    assert_eq!(product.id, PRODUCT);
+    assert_eq!(product.brand, None);
+    assert_eq!(product.unit, Unit::Ml);
+    assert_eq!(
+        product.per_100,
+        Nutrition {
+            kcal: 50.0,
+            protein_g: 25.0,
+            carbs_g: 12.5,
+            fat_g: 0.0
+        }
+    );
+}
+
+#[tokio::test]
+async fn product_reports_missing_and_malformed_records() {
+    let (_server, yazio) = signed_in().await;
+    assert_eq!(yazio.product(PRODUCT).await, Err(DiaryError::NotFound));
+
+    for (field, value) in [
+        ("name", json!("  ")),
+        ("base_unit", json!("oz")),
+        ("nutrients", nutrients(-1.0, 0.0, 0.0, 0.0)),
+        // Looks like a value per 100 g, which would be scaled a second time.
+        ("nutrients", nutrients(370.0, 13.0, 59.0, 7.0)),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let mut body = hit(1);
+        body[field] = value;
+        mock_get(&server, &format!("/products/{PRODUCT}"), body).await;
+        assert_eq!(
+            yazio.product(PRODUCT).await,
+            Err(DiaryError::InvalidResponse),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_sends_region_and_caps_results() {
+    let (server, yazio) = signed_in().await;
+    let hits: Vec<_> = (1..=MAX_SEARCH_RESULTS as u128 + 5).map(hit).collect();
+    Mock::given(method("GET"))
+        .and(path("/v15/products/search"))
+        .and(query_param("query", "skyr & müsli"))
+        .and(query_param("countries", "DE"))
+        .and(query_param("locales", "de_DE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(hits))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let products = yazio.search("  skyr & müsli ").await.unwrap();
+    assert_eq!(products.len(), MAX_SEARCH_RESULTS);
+    assert_eq!(products[0].id, Uuid::from_u128(1));
+    assert_eq!(products[0].brand.as_deref(), Some("Dairy"));
+    assert_eq!(products[0].per_100.kcal, 50.0);
+}
+
+#[tokio::test]
+async fn search_skips_bad_hits_unless_all_are_bad() {
+    let mut bad = hit(1);
+    bad["base_unit"] = json!("oz");
+
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/products/search", json!([bad, hit(2)])).await;
+    let products = yazio.search("skyr").await.unwrap();
+    assert_eq!(
+        products.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [Uuid::from_u128(2)]
+    );
+
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/products/search", json!([bad])).await;
+    assert_eq!(yazio.search("skyr").await, Err(DiaryError::InvalidResponse));
+
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/products/search", json!([])).await;
+    assert_eq!(yazio.search("skyr").await, Ok(vec![]));
+}
+
+#[tokio::test]
+async fn entries_returns_products_only() {
+    let (server, yazio) = signed_in().await;
+    let body = json!({
+        "products": [{
+            "id": ENTRY, "product_id": PRODUCT, "date": "2026-12-17 12:30:00",
+            "daytime": "snack", "amount": 42.5, "serving": null, "serving_quantity": null,
+        }],
+        "recipe_portions": [{"id": "r"}],
+        "simple_products": [{"id": "s"}],
+    });
+    mock_get(&server, "/user/consumed-items", body).await;
+    let expected = Entry {
+        id: ENTRY,
+        product_id: PRODUCT,
+        amount: 42.5,
+        meal: Meal::Snack,
+        date: date(),
+    };
+    assert_eq!(yazio.entries(date()).await, Ok(vec![expected]));
+}
+
+#[tokio::test]
+async fn entries_rejects_malformed_records() {
+    for (field, value) in [
+        ("date", json!("2026-12-18 00:00:00")),
+        ("date", json!("yesterday")),
+        ("amount", json!(-1)),
+        ("daytime", json!("brunch")),
+        ("id", json!("not-a-uuid")),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let mut item = json!({
+            "id": ENTRY, "product_id": PRODUCT, "date": "2026-12-17 12:30:00",
+            "daytime": "snack", "amount": 1,
+        });
+        item[field] = value;
+        mock_get(&server, "/user/consumed-items", json!({"products": [item]})).await;
+        assert_eq!(
+            yazio.entries(date()).await,
+            Err(DiaryError::InvalidResponse),
+            "{field}"
+        );
+    }
+}
+
+// --- Writes ---
+
+#[tokio::test]
+async fn add_sends_one_batch() {
+    let (server, yazio) = signed_in().await;
+    let item = |id: u128| {
+        json!({
+            "id": Uuid::from_u128(id), "product_id": PRODUCT, "date": "2026-12-17 00:00:00",
+            "daytime": "lunch", "amount": 150.0, "serving": null, "serving_quantity": null,
+        })
+    };
+    Mock::given(method("POST"))
+        .and(path("/v15/user/consumed-items"))
+        .and(body_json(json!({
+            "products": [item(1), item(2)], "recipe_portions": [], "simple_products": [],
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    yazio.add(&[entry(1), entry(2)]).await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_sends_one_batch() {
+    let (server, yazio) = signed_in().await;
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    Mock::given(method("DELETE"))
+        .and(path("/v15/user/consumed-items"))
+        .and(body_json(ids))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    yazio.remove(&ids).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_input_never_reaches_the_network() {
+    let server = MockServer::start().await;
+    let yazio = client(&server);
+
+    for amount in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+        let entries = [Entry { amount, ..entry(1) }];
+        assert_eq!(
+            yazio.add(&entries).await,
+            Err(DiaryError::Rejected),
+            "{amount}"
+        );
+    }
+    let too_many: Vec<_> = (1..=MAX_BATCH as u128 + 1).map(entry).collect();
+    let ids: Vec<_> = too_many.iter().map(|entry| entry.id).collect();
+    let no_product = Entry {
+        product_id: Uuid::nil(),
+        ..entry(1)
+    };
+    for entries in [
+        &too_many[..],
+        &[entry(1), entry(1)],
+        &[entry(0)],
+        &[no_product],
+    ] {
+        assert_eq!(yazio.add(entries).await, Err(DiaryError::Rejected));
+    }
+    for ids in [&ids[..], &[ENTRY, ENTRY], &[Uuid::nil()]] {
+        assert_eq!(yazio.remove(ids).await, Err(DiaryError::Rejected));
+    }
+    for query in ["", "  ", "a\nb", &"x".repeat(201)] {
+        assert_eq!(yazio.search(query).await, Err(DiaryError::Rejected));
+    }
+    assert_eq!(yazio.product(Uuid::nil()).await, Err(DiaryError::Rejected));
+    assert_eq!(yazio.day(Date::MIN).await, Err(DiaryError::Rejected));
+
+    // Empty batches are a no-op.
+    yazio.add(&[]).await.unwrap();
+    yazio.remove(&[]).await.unwrap();
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_writes_are_sent_exactly_once() {
+    for (status, error) in [
+        (400, DiaryError::Rejected),
+        (401, DiaryError::Authentication),
+        (403, DiaryError::Rejected),
+        (404, DiaryError::Rejected),
+        (429, DiaryError::Unavailable),
+        (500, DiaryError::Unavailable),
+        (503, DiaryError::Unavailable),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_status(&server, "POST", status, 1).await;
+        mock_status(&server, "DELETE", status, 1).await;
+        assert_eq!(yazio.add(&[entry(1)]).await, Err(error), "add {status}");
+        assert_eq!(yazio.remove(&[ENTRY]).await, Err(error), "remove {status}");
+    }
+}
+
+#[tokio::test]
+async fn unauthorized_write_renews_the_token_for_the_next_call() {
+    let server = MockServer::start().await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "password"}),
+        token(1, 3600),
+        1,
+    )
+    .await;
+    mock_grant(
+        &server,
+        json!({"grant_type": "refresh_token"}),
+        token(2, 3600),
+        1,
+    )
+    .await;
+    for (bearer, status) in [("Bearer access-1", 401), ("Bearer access-2", 204)] {
+        Mock::given(method("POST"))
+            .and(header("authorization", bearer))
+            .and(path("/v15/user/consumed-items"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let yazio = client(&server);
+    assert_eq!(
+        yazio.add(&[entry(1)]).await,
+        Err(DiaryError::Authentication)
+    );
+    yazio.add(&[entry(1)]).await.unwrap();
+}
+
+// --- Transport ---
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let target = MockServer::start().await;
+    let (server, yazio) = signed_in().await;
+    Mock::given(path("/v15/user/consumed-items"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        yazio.entries(date()).await,
+        Err(DiaryError::InvalidResponse)
+    );
+    assert_eq!(
+        yazio.add(&[entry(1)]).await,
+        Err(DiaryError::InvalidResponse)
+    );
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oversized_and_non_json_bodies_are_rejected() {
+    for body in ["x".repeat(super::http::MAX_BODY_BYTES + 1), "<html>".into()] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            yazio.entries(date()).await,
+            Err(DiaryError::InvalidResponse)
+        );
+    }
+}
+
+#[tokio::test]
+async fn timeouts_are_unavailable_and_not_retried() {
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("POST"))
+        .and(path("/v15/user/consumed-items"))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(30)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(yazio.add(&[entry(1)]).await, Err(DiaryError::Unavailable));
+}
