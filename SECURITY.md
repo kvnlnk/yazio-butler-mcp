@@ -1,0 +1,11 @@
+# Security and privacy
+
+Report vulnerabilities through [private vulnerability reporting](https://github.com/kvnlnk/yazio-butler-mcp/security/advisories/new). Include a minimal synthetic example, affected commit and expected behavior. Keep credentials, account IDs, diary data and unsanitized logs private.
+
+Run the server locally under your account. Only connect a trusted client that shows the complete preview and forwards the human answer unchanged. A malicious client can impersonate a human. Treat product and brand strings as untrusted text.
+
+Live mode sends queries and account credentials to YAZIO over HTTPS. OAuth tokens remain in memory. The server has no telemetry. Your MCP client, message gateway and model provider may still receive and retain meal data. Review their settings before connecting.
+
+The live write journal contains dates, amounts, product IDs, operation IDs and entry IDs. It is an unencrypted SQLite database in `$XDG_STATE_HOME/yazio-butler/` (default `~/.local/state/yazio-butler/`). Use a private, local filesystem. New files are created with Unix mode 0600. A hash of the normalized username separates accounts. Use one installation and one stable login per account.
+
+Keep the journal for as long as you need retry protection or undo. To erase local state, stop all server processes and remove that account's database and companion files. This loses the history needed for deduplication and undo. It does not delete remote entries. Remove credentials separately from the environment and client configuration.

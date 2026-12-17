@@ -1,0 +1,9 @@
+/target/
+.env*
+!.env.example
+*.sqlite*
+*.db*
+*.log
+.DS_Store
+.idea/
+.vscode/
