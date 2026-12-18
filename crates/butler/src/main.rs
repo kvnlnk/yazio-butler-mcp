@@ -51,6 +51,45 @@ fn required(name: &str) -> Result<String> {
         .ok_or_else(|| format!("Set {name} or start with --demo").into())
 }
 
+/// Public OAuth client embedded by scripts/build-live.py. Plain builds have none.
+const BUNDLED_CLIENT: Option<(&str, &str)> = match (
+    option_env!("BUTLER_DEFAULT_CLIENT_ID"),
+    option_env!("BUTLER_DEFAULT_CLIENT_SECRET"),
+) {
+    (None, None) => None,
+    (Some(id), Some(secret)) if !id.trim_ascii().is_empty() && !secret.trim_ascii().is_empty() => {
+        Some((id, secret))
+    }
+    _ => panic!("Set both BUTLER_DEFAULT_CLIENT_ID and BUTLER_DEFAULT_CLIENT_SECRET or neither"),
+};
+
+type Setting = std::result::Result<String, env::VarError>;
+
+/// Pick a complete override or the bundled pair. Never mix the two.
+fn oauth_client(
+    id: Setting,
+    secret: Setting,
+    bundled: Option<(&str, &str)>,
+) -> Result<(String, String)> {
+    use env::VarError::NotPresent;
+    match (id, secret) {
+        (Ok(id), Ok(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => {
+            Ok((id, secret))
+        }
+        (Err(NotPresent), Err(NotPresent)) => bundled
+            .map(|(id, secret)| (id.to_owned(), secret.to_owned()))
+            .ok_or_else(|| {
+                "No bundled OAuth client. Build with python3 scripts/build-live.py \
+                 or set YAZIO_CLIENT_ID and YAZIO_CLIENT_SECRET"
+                    .into()
+            }),
+        _ => Err(
+            "Set both YAZIO_CLIENT_ID and YAZIO_CLIENT_SECRET to nonempty values or unset both"
+                .into(),
+        ),
+    }
+}
+
 fn state(username: &str) -> Result<Journal> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -109,11 +148,17 @@ async fn main() -> Result<()> {
         )
     } else {
         let name = required("YAZIO_USERNAME")?;
+        let password = required("YAZIO_PASSWORD")?;
+        let (client_id, client_secret) = oauth_client(
+            env::var("YAZIO_CLIENT_ID"),
+            env::var("YAZIO_CLIENT_SECRET"),
+            BUNDLED_CLIENT,
+        )?;
         let client = Yazio::new(
             name.clone(),
-            required("YAZIO_PASSWORD")?,
-            required("YAZIO_CLIENT_ID")?,
-            required("YAZIO_CLIENT_SECRET")?,
+            password,
+            client_id,
+            client_secret,
             setting("BUTLER_COUNTRY", "DE"),
             setting("BUTLER_LOCALE", "de_DE"),
         )
@@ -131,4 +176,33 @@ async fn main() -> Result<()> {
         .await
         .map_err(|_| "MCP session failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUNDLED: Option<(&str, &str)> = Some(("bundled-id", "bundled-secret"));
+
+    fn pair(id: &str, secret: &str) -> (String, String) {
+        (id.to_owned(), secret.to_owned())
+    }
+
+    #[test]
+    fn complete_override_replaces_the_bundled_client() {
+        for bundled in [BUNDLED, None] {
+            let client = oauth_client(Ok("own-id".into()), Ok("own-secret".into()), bundled);
+            assert_eq!(client.unwrap(), pair("own-id", "own-secret"));
+        }
+    }
+
+    #[test]
+    fn bundled_client_is_used_only_without_overrides() {
+        let unset = || Err(env::VarError::NotPresent);
+        let client = oauth_client(unset(), unset(), BUNDLED);
+        assert_eq!(client.unwrap(), pair("bundled-id", "bundled-secret"));
+        assert!(oauth_client(unset(), unset(), None).is_err());
+        assert!(oauth_client(Ok("own-id".into()), unset(), BUNDLED).is_err());
+        assert!(oauth_client(unset(), Ok("own-secret".into()), BUNDLED).is_err());
+    }
 }

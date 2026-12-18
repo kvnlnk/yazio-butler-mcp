@@ -74,7 +74,7 @@ Restart Hermes and ask *“What are my totals today?”* For an ambiguous search
 | `log_meal` | Resolves up to twelve items and asks for one confirmation before submitting the meal. |
 | `undo` | Targets a previous operation by request ID and requires a fresh confirmation. |
 
-**Live mode starts read-only.** For live access you need YAZIO account credentials and an authorized OAuth client ID and secret. These are not bundled. Follow the [setup guide](docs/hermes.md) before enabling writes.
+**Live mode starts read-only.** Build with `python3 scripts/build-live.py`, then set `YAZIO_USERNAME` (your email) and `YAZIO_PASSWORD`. Future release binaries will use the same build. It bundles the shared client values published by yazio-mcp, which are not official API access and may stop working. Login has not been confirmed against the live service. Follow the [setup guide](docs/hermes.md#connect-a-real-account) before enabling writes.
 
 A local SQLite journal reserves each request ID before sending a write. Repeating the same request checks the original outcome. If a batch is incomplete, Butler reports uncertainty and leaves missing entries alone. A new ID counts as a new request.
 

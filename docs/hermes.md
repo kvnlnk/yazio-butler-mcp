@@ -21,9 +21,18 @@ Use `["serve", "--demo", "--read-only"]` to expose just the read tools. Copy [th
 
 ## Connect a real account
 
-Live mode requires authorized OAuth client credentials as well as a username and password. A standard account login alone is insufficient. If you have no client credentials, use the demo. Never paste secrets into chat or put them in the repository.
+Build the live binary from the repository root. This needs Python 3 and network access to GitHub.
 
-Configure the four YAZIO values through your private environment or Hermes secret store. Use variable references in `~/.hermes/config.yaml`. Replace the demo entry with the following.
+```sh
+python3 scripts/build-live.py
+realpath target/release/yazio-butler
+```
+
+The script reads the shared native client values from a pinned, hash-checked source file in [fliptheweb/yazio-mcp](https://github.com/fliptheweb/yazio-mcp) and compiles them in. It does not run that file, and the finished binary never contacts GitHub. Future release binaries will be built the same way.
+
+An ordinary `cargo build --release --locked` has no bundled client. It writes to the same path and can replace your live build, so copy the live binary somewhere stable or run the script again.
+
+You then need just your YAZIO email and password. Set `YAZIO_USERNAME` and `YAZIO_PASSWORD` through your private environment or Hermes secret store. Never paste secrets into chat or put them in the repository. Use variable references in `~/.hermes/config.yaml` and replace the demo entry with the following.
 
 ```yaml
 mcp_servers:
@@ -33,14 +42,16 @@ mcp_servers:
     env:
       YAZIO_USERNAME: "${YAZIO_USERNAME}"
       YAZIO_PASSWORD: "${YAZIO_PASSWORD}"
-      YAZIO_CLIENT_ID: "${YAZIO_CLIENT_ID}"
-      YAZIO_CLIENT_SECRET: "${YAZIO_CLIENT_SECRET}"
       BUTLER_TIMEZONE: Europe/Berlin
       BUTLER_COUNTRY: DE
       BUTLER_LOCALE: de_DE
 ```
 
 The last three values show the defaults. Use an IANA timezone for the diary owner's location and a country and locale for product searches. Dates default to the local day when the request starts. Use an explicit date for past entries.
+
+This is not an official API. The bundled client values may stop working at any time, and login has not been confirmed against the live service.
+
+To use your own OAuth client with any build, add both `YAZIO_CLIENT_ID` and `YAZIO_CLIENT_SECRET` to `env`. They must be set together and nonblank. Otherwise leave both out, because Butler refuses to start with a partial or blank pair.
 
 To test a live write, review [the checklist](live.md), then replace `--read-only` with `--allow-writes` and enable elicitation as above. Write access requires a trusted client that supports MCP form elicitation over the 2025-11-25 protocol. Butler gives the client 120 seconds to respond. Declines, missing answers and timeouts block that attempt. Never configure a client to automatically approve changes.
 

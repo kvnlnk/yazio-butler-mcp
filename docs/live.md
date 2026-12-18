@@ -1,8 +1,9 @@
 # Live compatibility checklist
 
-Live compatibility has not been established. Use a dedicated test account and authorized client credentials. Keep all personal information out of public reports, logs and fixtures.
+Live compatibility has not been established. Use a dedicated test account and a [live build](hermes.md#connect-a-real-account), or your own OAuth client. Keep all personal information out of public reports, logs and fixtures.
 
-- [ ] Start read-only. Compare the selected local day, calories, macros, water units and activity-adjusted goals with the app.
+- [ ] Start read-only with only the account email and password set. Confirm that login works with the bundled client values.
+- [ ] Compare the selected local day, calories, macros, water units and activity-adjusted goals with the app.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
 - [ ] Try the offline [Hermes walkthrough](hermes.md) on your client. Verify that every amount, product, date, meal and action is visible before a decision.
 - [ ] On a test diary, enable writes and decline an addition. Check that the app did not change.
