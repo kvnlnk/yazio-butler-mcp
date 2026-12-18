@@ -12,7 +12,6 @@ use clap::{Parser, Subcommand};
 use jiff::{Timestamp, tz::TimeZone};
 use journal::Journal;
 use rmcp::{ServiceExt, transport::stdio};
-use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -63,8 +62,7 @@ fn state(username: &str) -> Result<Journal> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.recursive(true).create(&dir)?;
-    let hash = Sha256::digest(username.trim().to_lowercase());
-    Ok(Journal::open(&dir.join(format!("{hash:x}.sqlite3")))?)
+    Ok(Journal::open(&dir.join(journal::file_name(username)))?)
 }
 
 #[tokio::main]

@@ -22,7 +22,7 @@ rmcp = { version = "3.16", default-features = false, features = ["macros","serve
 schemars = { version = "1", features = ["uuid1", "jiff02"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 async-trait.workspace = true
