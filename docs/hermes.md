@@ -49,7 +49,7 @@ mcp_servers:
 
 The last three values show the defaults. Use an IANA timezone for the diary owner's location and a country and locale for product searches. Dates default to the local day when the request starts. Use an explicit date for past entries.
 
-This is not an official API. The bundled client values may stop working at any time, and login has not been confirmed against the live service.
+This is not an official API. The bundled client values may stop working at any time. Login with them has worked in a [smoke test](live.md#smoke-test) on one account. That test used a separate MCP test client, so live use through Hermes is still unverified.
 
 To use your own OAuth client with any build, add both `YAZIO_CLIENT_ID` and `YAZIO_CLIENT_SECRET` to `env`. They must be set together and nonblank. Otherwise leave both out, because Butler refuses to start with a partial or blank pair.
 
