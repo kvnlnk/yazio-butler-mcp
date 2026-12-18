@@ -1,4 +1,5 @@
-//! Authenticated JSON transport. Errors never carry URLs, bodies or credentials.
+//! Authenticated JSON transport. Errors may carry an HTTP status, but never URLs, bodies
+//! or credentials.
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -225,7 +226,7 @@ impl Http {
             });
         let response = send(request).await.map_err(|error| match error {
             // OAuth reports bad credentials and expired refresh tokens as 400.
-            DiaryError::Rejected | DiaryError::NotFound => DiaryError::Authentication,
+            DiaryError::RejectedStatus(_) | DiaryError::NotFound => DiaryError::Authentication,
             error => error,
         })?;
         read_json::<TokenResponse>(response).await?.try_into()
@@ -235,7 +236,7 @@ impl Http {
 /// A 404 from a fixed endpoint says nothing about a product.
 fn endpoint_missing(error: DiaryError) -> DiaryError {
     match error {
-        DiaryError::NotFound => DiaryError::Rejected,
+        DiaryError::NotFound => DiaryError::RejectedStatus(StatusCode::NOT_FOUND.as_u16()),
         error => error,
     }
 }
@@ -247,7 +248,7 @@ async fn send(request: RequestBuilder) -> Result<Response, DiaryError> {
         StatusCode::UNAUTHORIZED => Err(DiaryError::Authentication),
         StatusCode::NOT_FOUND => Err(DiaryError::NotFound),
         StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => Err(DiaryError::Unavailable),
-        status if status.is_client_error() => Err(DiaryError::Rejected),
+        status if status.is_client_error() => Err(DiaryError::RejectedStatus(status.as_u16())),
         status if status.is_server_error() => Err(DiaryError::Unavailable),
         _ => Err(DiaryError::InvalidResponse),
     }

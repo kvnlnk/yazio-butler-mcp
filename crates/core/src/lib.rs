@@ -66,6 +66,9 @@ pub enum DiaryError {
     NotFound,
     #[error("request rejected")]
     Rejected,
+    /// The server refused the request with this HTTP client error status.
+    #[error("request rejected (HTTP {0})")]
+    RejectedStatus(u16),
 }
 
 #[async_trait]
