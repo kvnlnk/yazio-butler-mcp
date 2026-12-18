@@ -148,6 +148,14 @@ fn temp() -> (TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+#[test]
+fn file_name_stays_stable_for_existing_journals() {
+    // Computed independently of the implementation. The leading zero byte must be kept.
+    let expected = "0085697974f36e7f16cb8dd4e307558f0b8af9b398fe2dd0c73a517dace5a124.sqlite3";
+    assert_eq!(file_name("synthetic-40@example.test"), expected);
+    assert_eq!(file_name("  Synthetic-40@Example.TEST\n"), expected);
+}
+
 #[tokio::test]
 async fn replay_with_new_entry_ids_writes_once() {
     let (journal, diary, id, entries) = (
