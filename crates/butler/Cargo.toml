@@ -19,7 +19,7 @@ butler-yazio.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rmcp = { version = "3.16", default-features = false, features = ["macros","server","transport-io","elicitation"] }
-schemars = { version = "1", features = ["uuid1", "jiff02"] }
+schemars = { version = "1", features = ["uuid1"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = "0.10"
