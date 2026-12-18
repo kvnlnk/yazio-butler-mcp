@@ -451,6 +451,7 @@ async fn undo_without_visible_entries_keeps_the_write_status() {
     for (error, expected) in [
         (DiaryError::Unavailable, Status::Unconfirmed),
         (DiaryError::Rejected, Status::Rejected),
+        (DiaryError::RejectedStatus(422), Status::Rejected),
     ] {
         let (journal, diary) = (Journal::memory().unwrap(), Fake::failing_add(0, error));
         let id = Uuid::new_v4();

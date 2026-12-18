@@ -388,7 +388,10 @@ async fn day_sums_meals_and_keeps_goals_and_water() {
 #[tokio::test]
 async fn missing_endpoint_is_not_a_missing_product() {
     let (_server, yazio) = signed_in().await;
-    assert_eq!(yazio.day(date()).await, Err(DiaryError::Rejected));
+    assert_eq!(
+        yazio.day(date()).await,
+        Err(DiaryError::RejectedStatus(404))
+    );
 }
 
 #[tokio::test]
@@ -476,6 +479,7 @@ async fn search_sends_region_and_caps_results() {
         .and(query_param("query", "skyr & müsli"))
         .and(query_param("countries", "DE"))
         .and(query_param("locales", "de_DE"))
+        .and(query_param("sex", "male"))
         .respond_with(ResponseTemplate::new(200).set_body_json(hits))
         .expect(1)
         .mount(&server)
@@ -486,6 +490,20 @@ async fn search_sends_region_and_caps_results() {
     assert_eq!(products[0].id, Uuid::from_u128(1));
     assert_eq!(products[0].brand.as_deref(), Some("Dairy"));
     assert_eq!(products[0].per_100.kcal, 50.0);
+}
+
+#[tokio::test]
+async fn refused_search_reports_only_the_http_status() {
+    let (server, yazio) = signed_in().await;
+    Mock::given(path("/v15/products/search"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("hunter2 skyr"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let error = yazio.search("skyr").await.unwrap_err();
+    assert_eq!(error, DiaryError::RejectedStatus(422));
+    assert_eq!(error.to_string(), "request rejected (HTTP 422)");
 }
 
 #[tokio::test]
@@ -639,10 +657,10 @@ async fn invalid_input_never_reaches_the_network() {
 #[tokio::test]
 async fn failed_writes_are_sent_exactly_once() {
     for (status, error) in [
-        (400, DiaryError::Rejected),
+        (400, DiaryError::RejectedStatus(400)),
         (401, DiaryError::Authentication),
-        (403, DiaryError::Rejected),
-        (404, DiaryError::Rejected),
+        (403, DiaryError::RejectedStatus(403)),
+        (404, DiaryError::RejectedStatus(404)),
         (429, DiaryError::Unavailable),
         (500, DiaryError::Unavailable),
         (503, DiaryError::Unavailable),

@@ -21,6 +21,10 @@ use http::{Credentials, Http};
 const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
 
+/// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
+/// YAZIO may refuse searches without it.
+const SEARCH_SEX: &str = "male";
+
 const MAX_SEARCH_RESULTS: usize = 20;
 const MAX_QUERY_CHARS: usize = 200;
 const MAX_BATCH: usize = 100;
@@ -104,6 +108,7 @@ impl Diary for Yazio {
             ("query", query.to_owned()),
             ("countries", self.country.clone()),
             ("locales", self.locale.clone()),
+            ("sex", SEARCH_SEX.to_owned()),
         ];
         let hits = self.http.get("/products/search", &query).await?;
         wire::search_results(hits, MAX_SEARCH_RESULTS)

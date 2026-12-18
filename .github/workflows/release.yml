@@ -73,7 +73,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           rustup target add "$TARGET"
-          cargo build --release --locked --package yazio-butler --target "$TARGET"
+          python3 scripts/build-live.py --target "$TARGET"
           "target/$TARGET/release/yazio-butler" --help > /dev/null
       - name: Package
         env:
