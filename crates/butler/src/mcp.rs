@@ -33,6 +33,7 @@ pub struct Butler {
 #[serde(deny_unknown_fields)]
 struct DayQuery {
     /// Local YYYY-MM-DD. Defaults to today.
+    #[schemars(with = "Option<String>", extend("format" = "date"))]
     date: Option<Date>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -45,6 +46,7 @@ struct Search {
 struct LogMeal {
     /// Fresh UUID per intent. Reuse unchanged on retries.
     request_id: Uuid,
+    #[schemars(with = "Option<String>", extend("format" = "date"))]
     date: Option<Date>,
     meal: Meal,
     #[schemars(length(min = 1, max = 12))]
@@ -160,7 +162,7 @@ impl Butler {
         }
     }
     fn today(&self) -> Date {
-        Timestamp::now().to_zoned(self.zone.clone()).date()
+        Timestamp::now().to_zoned_datetime(self.zone.clone()).date()
     }
 
     /// Get consumed, target and remaining calories and macros. A negative remainder means over target.

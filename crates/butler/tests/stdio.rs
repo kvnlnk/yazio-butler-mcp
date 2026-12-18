@@ -129,6 +129,59 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
 }
 
 #[tokio::test]
+async fn tool_schemas_describe_dates_as_iso_strings() {
+    let mut c = Client::start(false, false).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let schema = |name: &str, kind: &str| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        tool[kind].clone()
+    };
+    let required = |schema: &Value| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.contains(&json!("date")))
+    };
+    for name in ["day", "log_meal"] {
+        let input = schema(name, "inputSchema");
+        let date = &input["properties"]["date"];
+        assert_eq!(date["type"], json!(["string", "null"]), "{input}");
+        assert_eq!(date["format"], "date", "{input}");
+        assert!(!required(&input), "{input}");
+    }
+    let output = schema("day", "outputSchema");
+    assert_eq!(
+        output["properties"]["date"],
+        json!({"type":"string","format":"date"})
+    );
+    assert!(required(&output), "{output}");
+}
+
+#[tokio::test]
+async fn dates_round_trip_as_iso_strings_and_reject_other_formats() {
+    let mut c = Client::start(false, true).await;
+    let reply = c.call("day", json!({"date":"2024-02-29"})).await;
+    assert_eq!(
+        reply["result"]["structuredContent"]["date"], "2024-02-29",
+        "{reply}"
+    );
+    let reply = c.call("day", json!({"date":null})).await;
+    assert!(
+        reply["result"]["structuredContent"]["date"].is_string(),
+        "{reply}"
+    );
+    for date in ["2023-02-29", "29.02.2024"] {
+        let reply = c.call("day", json!({"date":date})).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancel_decline_or_forged_confirm_never_submit() {
     let mut c = Client::start(true, false).await;
     let before = c.total().await;
