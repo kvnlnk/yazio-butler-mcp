@@ -4,6 +4,7 @@
 //! most once: after [`DiaryError::Unavailable`] or [`DiaryError::InvalidResponse`] the outcome is
 //! unknown, and callers should read the diary before trying again.
 mod http;
+mod intakes;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -11,15 +12,27 @@ mod wire;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use butler_core::{Day, Diary, DiaryError, Entry, Product};
+use butler_core::{
+    Day, DayTotals, Diary, DiaryError, Entry, Meal, Product,
+    intake::Intakes,
+    recent::{MAX_ENTRIES, RecentFoods, rank},
+};
 use jiff::civil::Date;
 use reqwest::Method;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use http::{Credentials, Http};
+use intakes::{Cache, Loader};
 
 const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
+const LATEST_ITEMS: &str = "/user/consumed-items/latest";
+const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
+
+/// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
+/// YAZIO may refuse searches without it.
+const SEARCH_SEX: &str = "male";
 
 const MAX_SEARCH_RESULTS: usize = 20;
 const MAX_QUERY_CHARS: usize = 200;
@@ -33,6 +46,8 @@ pub struct Yazio {
     http: Http,
     country: String,
     locale: String,
+    /// Only for recent foods. Writes and undo always read products again.
+    recent_products: Mutex<Cache>,
 }
 
 impl Yazio {
@@ -80,6 +95,7 @@ impl Yazio {
             http: Http::new(base_url, credentials)?,
             country,
             locale,
+            recent_products: Mutex::default(),
         })
     }
 }
@@ -93,6 +109,13 @@ impl Diary for Yazio {
         summary.into_day(date)
     }
 
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live.
+    async fn nutrients_daily(&self, start: Date, end: Date) -> Result<Vec<DayTotals>, DiaryError> {
+        let query = [("start", date_query(start)?), ("end", date_query(end)?)];
+        let rows: Vec<wire::DailyNutrients> = self.http.get(NUTRIENTS_DAILY, &query).await?;
+        rows.into_iter().map(|row| row.into_totals()).collect()
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError> {
         let query = query.trim();
         ensure(
@@ -104,6 +127,7 @@ impl Diary for Yazio {
             ("query", query.to_owned()),
             ("countries", self.country.clone()),
             ("locales", self.locale.clone()),
+            ("sex", SEARCH_SEX.to_owned()),
         ];
         let hits = self.http.get("/products/search", &query).await?;
         wire::search_results(hits, MAX_SEARCH_RESULTS)
@@ -121,6 +145,27 @@ impl Diary for Yazio {
         let query = [("date", date_query(date)?)];
         let items: wire::ConsumedItems = self.http.get(CONSUMED_ITEMS, &query).await?;
         items.into_entries(date)
+    }
+
+    /// Loads each product or recipe once per call and keeps nothing afterwards.
+    async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
+        Loader::new(&self.http, &mut Cache::default())
+            .intakes(date)
+            .await
+    }
+
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live. Product
+    /// details are kept for later calls of this method, and nothing else reads them.
+    async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+        let query = [("limit", MAX_ENTRIES.to_string())];
+        let rows = self.http.get(LATEST_ITEMS, &query).await?;
+        let (entries, complete) = intakes::logged_products(rows)?;
+        // Held while loading, so concurrent calls request each product once.
+        let mut cache = self.recent_products.lock().await;
+        cache.forget_failures();
+        Loader::new(&self.http, &mut cache)
+            .recent_foods(rank(entries, meal), complete)
+            .await
     }
 
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {

@@ -1,6 +1,7 @@
 //! Validate all quantities and build a preview from the exact records to be sent.
 use crate::{Diary, DiaryError, Entry, Meal, Product, Unit};
 use jiff::civil::Date;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -68,6 +69,41 @@ fn label(raw: &str) -> String {
         .collect()
 }
 
+fn symbol(unit: Unit) -> &'static str {
+    match unit {
+        Unit::G => "g",
+        Unit::Ml => "ml",
+    }
+}
+
+/// Describes an addition and names its products that `existing` already lists for the same date
+/// and meal. The notice is informational and never prevents the addition.
+pub fn describe_addition(
+    items: &[(Entry, Product)],
+    existing: &[Entry],
+) -> Result<String, PreviewError> {
+    let mut message = describe(items)?;
+    let mut noticed = HashSet::new();
+    for (entry, product) in items {
+        let unit = symbol(product.unit);
+        let amounts: Vec<_> = existing
+            .iter()
+            .filter(|e| {
+                e.date == entry.date && e.meal == entry.meal && e.product_id == entry.product_id
+            })
+            .map(|e| format!("{} {unit}", e.amount))
+            .collect();
+        if !amounts.is_empty() && noticed.insert(product.id) {
+            message.push_str(&format!(
+                "\nAlready logged for this date and meal: {} — {}",
+                amounts.join(" + "),
+                label(&product.name)
+            ));
+        }
+    }
+    Ok(message)
+}
+
 pub fn describe(items: &[(Entry, Product)]) -> Result<String, PreviewError> {
     let (first, _) = items.first().ok_or(PreviewError::Size)?;
     let mut lines = vec![format!("{} · {:?}", first.date, first.meal)];
@@ -76,10 +112,7 @@ pub fn describe(items: &[(Entry, Product)]) -> Result<String, PreviewError> {
         if entry.product_id != product.id || entry.date != first.date || entry.meal != first.meal {
             return Err(DiaryError::InvalidResponse.into());
         }
-        let unit = match product.unit {
-            Unit::G => "g",
-            Unit::Ml => "ml",
-        };
+        let unit = symbol(product.unit);
         energy += product.per_100.kcal * entry.amount / 100.;
         protein += product.per_100.protein_g * entry.amount / 100.;
         let brand = product
@@ -148,6 +181,48 @@ mod tests {
         assert!(message.contains("Dairy"));
         assert!(!message.contains('\u{202e}'));
         assert!(!message.contains("Skyr\n"));
+    }
+
+    #[test]
+    fn notice_needs_the_same_date_meal_and_product() {
+        let entry = |amount| Entry {
+            id: Uuid::new_v4(),
+            product_id: Uuid::nil(),
+            amount,
+            meal: Meal::Breakfast,
+            date: Date::MIN,
+        };
+        let items = [(entry(250.), skyr())];
+        let plain = describe(&items).unwrap();
+        for other in [
+            Entry {
+                date: Date::MAX,
+                ..entry(250.)
+            },
+            Entry {
+                meal: Meal::Lunch,
+                ..entry(250.)
+            },
+            Entry {
+                product_id: Uuid::from_u128(1),
+                ..entry(250.)
+            },
+        ] {
+            let message = describe_addition(&items, std::slice::from_ref(&other)).unwrap();
+            assert_eq!(message, plain, "{other:?}");
+        }
+        assert_eq!(describe_addition(&items, &[]).unwrap(), plain);
+
+        // Any amount matches. A product listed twice is noticed once, with its sanitized name.
+        let items = [(entry(250.), skyr()), (entry(50.), skyr())];
+        let message = describe_addition(&items, &[entry(100.), entry(20.5)]).unwrap();
+        let notice = "\nAlready logged for this date and meal: 100 g + 20.5 g — SkyrTest";
+        assert_eq!(message, describe(&items).unwrap() + notice);
+
+        let mut milk = skyr();
+        milk.unit = Unit::Ml;
+        let message = describe_addition(&[(entry(250.), milk)], &[entry(100.)]).unwrap();
+        assert!(message.contains("meal: 100 ml — SkyrTest"), "{message}");
     }
 
     #[tokio::test]

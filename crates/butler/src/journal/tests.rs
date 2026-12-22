@@ -4,7 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use butler_core::{Day, Meal, Product};
+use butler_core::{Day, DayTotals, Meal, Product, intake::Intakes, recent::RecentFoods};
 use jiff::civil::Date;
 use tempfile::TempDir;
 
@@ -79,6 +79,9 @@ impl Diary for Fake {
     async fn day(&self, _: Date) -> Result<Day, DiaryError> {
         unreachable!()
     }
+    async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+        unreachable!()
+    }
     async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
         unreachable!()
     }
@@ -94,6 +97,12 @@ impl Diary for Fake {
             .into_iter()
             .filter(|e| e.date == date)
             .collect())
+    }
+    async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+        unreachable!()
+    }
+    async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+        unreachable!()
     }
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
         *self.adds.lock().unwrap() += 1;
@@ -451,6 +460,7 @@ async fn undo_without_visible_entries_keeps_the_write_status() {
     for (error, expected) in [
         (DiaryError::Unavailable, Status::Unconfirmed),
         (DiaryError::Rejected, Status::Rejected),
+        (DiaryError::RejectedStatus(422), Status::Rejected),
     ] {
         let (journal, diary) = (Journal::memory().unwrap(), Fake::failing_add(0, error));
         let id = Uuid::new_v4();
