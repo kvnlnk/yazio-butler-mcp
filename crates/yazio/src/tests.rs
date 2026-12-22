@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
-use butler_core::period::{DayStatus, PeriodError, review};
+use butler_core::period::{DayStatus, Period, PeriodError, review};
 use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
 use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::Date;
@@ -455,7 +455,8 @@ async fn period_review_sends_two_data_requests() {
         .await;
 
     let start = Date::new(2026, 12, 15).unwrap();
-    let period = review(&yazio, start, date(), date()).await.unwrap();
+    let period = review(&yazio, start, date(), date(), false).await.unwrap();
+    assert_eq!(period.weight, None);
     let statuses: Vec<_> = period.days.iter().map(|day| day.status).collect();
     assert_eq!(
         statuses,
@@ -497,7 +498,8 @@ async fn invalid_periods_never_reach_the_network() {
             PeriodError::Diary(DiaryError::Rejected),
         ),
     ] {
-        assert_eq!(review(&yazio, start, end, today).await, Err(error));
+        let result = review(&yazio, start, end, today, true).await;
+        assert_eq!(result, Err(error));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -530,10 +532,87 @@ async fn period_rejects_malformed_rows() {
         .await;
         let start = Date::new(2026, 12, 15).unwrap();
         assert_eq!(
-            review(&yazio, start, date(), date()).await,
+            review(&yazio, start, date(), date(), false).await,
             Err(PeriodError::Diary(DiaryError::InvalidResponse)),
             "{body}"
         );
+    }
+}
+
+const WEIGHT: &str = "/user/bodyvalues/weight";
+
+/// Reviews 2026-12-15 to 2026-12-17 with a working diary and this weight response.
+async fn review_weight(weight: ResponseTemplate) -> (Result<Period, PeriodError>, Vec<String>) {
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/user/consumed-items/nutrients-daily", json!([])).await;
+    mock_get(&server, "/user/widgets/daily-summary", summary()).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v15{WEIGHT}")))
+        .and(query_param("start", "2026-12-15"))
+        .and(query_param("end", "2026-12-17"))
+        .respond_with(weight)
+        .mount(&server)
+        .await;
+    let start = Date::new(2026, 12, 15).unwrap();
+    let result = review(&yazio, start, date(), date(), true).await;
+    (result, data_requests(&server).await)
+}
+
+#[tokio::test]
+async fn period_weight_costs_one_more_data_request() {
+    let rows = json!([
+        {"id": ENTRY, "date": "2026-12-17 07:00:00", "value": 79.5},
+        {"id": ENTRY, "date": "2026-12-15 21:30:01", "value": 80},
+        {"id": ENTRY, "date": "2026-12-15 21:30:00", "value": 82.5},
+    ]);
+    let response = ResponseTemplate::new(200).set_body_json(rows);
+    let (period, requests) = review_weight(response).await;
+    let weight = period.unwrap().weight.unwrap();
+    let entries: Vec<_> = weight
+        .entries
+        .iter()
+        .map(|entry| (entry.date.day(), entry.weight_kg))
+        .collect();
+    assert_eq!(entries, [(15, 80.0), (17, 79.5)]);
+    assert_eq!(weight.change_kg, Some(-0.5));
+    assert_eq!(requests.len(), 3);
+    let weight_path = format!("/v15{WEIGHT}");
+    let weight_requests = requests.iter().filter(|path| **path == weight_path);
+    assert_eq!(weight_requests.count(), 1);
+}
+
+#[tokio::test]
+async fn period_rejects_malformed_weight_rows() {
+    let row = |date: Value, value: Value| json!([{"date": date, "value": value}]);
+    let at = || json!("2026-12-16 07:00:00");
+    for body in [
+        row(json!("2026-12-14 23:59:59"), json!(80)),
+        row(json!("2026-12-18 00:00:00"), json!(80)),
+        row(json!("2026-12-16"), json!(80)),
+        row(json!("yesterday"), json!(80)),
+        row(Value::Null, json!(80)),
+        row(at(), json!(19.9)),
+        row(at(), json!(500.1)),
+        row(at(), json!("80")),
+        row(at(), Value::Null),
+        json!({}),
+    ] {
+        let response = ResponseTemplate::new(200).set_body_json(&body);
+        let (result, _) = review_weight(response).await;
+        let error = PeriodError::Diary(DiaryError::InvalidResponse);
+        assert_eq!(result, Err(error), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_weight_fails_the_whole_period() {
+    for (status, error) in [
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (500, DiaryError::Unavailable),
+    ] {
+        let (result, _) = review_weight(ResponseTemplate::new(status)).await;
+        assert_eq!(result, Err(PeriodError::Diary(error)));
     }
 }
 

@@ -51,6 +51,9 @@ struct PeriodQuery {
     /// Today at the latest.
     #[schemars(with = "String", extend("format" = "date"))]
     end: Date,
+    /// Also list weight.
+    #[serde(default)]
+    include_weight: bool,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -217,9 +220,15 @@ impl Butler {
     #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<Period>())]
     async fn period(&self, Parameters(q): Parameters<PeriodQuery>) -> CallToolResult {
         respond(
-            period::review(self.diary.as_ref(), q.start, q.end, self.today())
-                .await
-                .map_err(Failure::from),
+            period::review(
+                self.diary.as_ref(),
+                q.start,
+                q.end,
+                self.today(),
+                q.include_weight,
+            )
+            .await
+            .map_err(Failure::from),
         )
     }
 
@@ -386,7 +395,7 @@ impl ServerHandler for Butler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use butler_core::{DayTotals, Entry, Unit, intake::Intakes};
+    use butler_core::{DayTotals, Entry, Unit, Weighing, intake::Intakes};
     use rmcp::ServiceExt;
     use serde_json::Value;
     use std::sync::Mutex;
@@ -406,6 +415,9 @@ mod tests {
             })
         }
         async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+            unreachable!()
+        }
+        async fn weighings(&self, _: Date, _: Date) -> Result<Vec<Weighing>, DiaryError> {
             unreachable!()
         }
         async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
@@ -515,6 +527,9 @@ mod tests {
             unreachable!()
         }
         async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+            unreachable!()
+        }
+        async fn weighings(&self, _: Date, _: Date) -> Result<Vec<Weighing>, DiaryError> {
             unreachable!()
         }
         async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {

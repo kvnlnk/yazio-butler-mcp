@@ -293,6 +293,53 @@ async fn period_reviews_a_demo_week_read_only() {
 }
 
 #[tokio::test]
+async fn period_adds_demo_weight_only_on_request() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    let ago = |days: i64| today.checked_sub(days.days()).unwrap();
+    let range = json!({"start":ago(6),"end":today});
+    let absent = c.call("period", range.clone()).await["result"]["structuredContent"].clone();
+    let mut keys: Vec<_> = absent.as_object().unwrap().keys().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["days", "end", "protein_goal_g", "start", "summary"]);
+
+    let mut args = range;
+    args["include_weight"] = json!(false);
+    let off = c.call("period", args.clone()).await;
+    assert_eq!(off["result"]["structuredContent"], absent, "{off}");
+
+    args["include_weight"] = json!(true);
+    let on = c.call("period", args.clone()).await;
+    let mut on = on["result"]["structuredContent"].clone();
+    let weight = on.as_object_mut().unwrap().remove("weight");
+    assert_eq!(
+        weight,
+        Some(json!({
+            "entries": [
+                {"date":ago(6),"weight_kg":80.5},
+                {"date":ago(4),"weight_kg":81.0},
+                {"date":ago(1),"weight_kg":79.75},
+            ],
+            "change_kg": -0.75,
+        }))
+    );
+    assert_eq!(on, absent);
+
+    // One day is not a change. The field stays present as null.
+    for (day, entries) in [
+        (ago(1), json!([{"date":ago(1),"weight_kg":79.75}])),
+        (today, json!([])),
+    ] {
+        let args = json!({"start":day,"end":day,"include_weight":true});
+        let reply = c.call("period", args).await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["weight"],
+            json!({"entries":entries,"change_kg":null}),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn recent_foods_suggest_demo_dinners_read_only() {
     let (mut c, today) = demo_in("Europe/Berlin").await;
     c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
@@ -414,6 +461,14 @@ async fn tool_schemas_describe_dates_as_iso_strings() {
     }
     let period = schema("period", "outputSchema");
     assert_required_date(&period["$defs"]["PeriodDay"], "date");
+    assert_required_date(&period["$defs"]["WeightEntry"], "date");
+    assert!(period["properties"]["weight"].is_object(), "{period}");
+    assert!(!required(&period, "weight"), "{period}");
+    let input = schema("period", "inputSchema");
+    let include_weight = &input["properties"]["include_weight"];
+    assert_eq!(include_weight["type"], "boolean", "{input}");
+    assert_eq!(include_weight["default"], false, "{input}");
+    assert!(!required(&input, "include_weight"), "{input}");
     let recent = schema("recent_foods", "outputSchema");
     assert_required_date(&recent["$defs"]["RecentFood"], "last_logged");
 }

@@ -5,7 +5,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `day` | Optional `date` and `include_entries` (default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). |
-| `period` | Required `start` and `end`, both inclusive | One entry per date plus a summary. At most 31 days, ending today or earlier. See [Period review](#period-review). |
+| `period` | Required `start` and `end`, both inclusive. Optional `include_weight` (default false) | One entry per date plus a summary. At most 31 days, ending today or earlier. With `include_weight`, also the weight. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
@@ -47,6 +47,19 @@ Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
 A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO.
 
 On one account, a week of live results [matched individual `day` reads](live.md#follow-up-test). A full week has not been compared with the app. It is also open whether `kcal_goal` includes activity.
+
+### Weight
+
+`period` with `include_weight: true` adds `weight`. Without the flag the result does not contain it and nothing about weight is requested.
+
+| Field | Meaning |
+| --- | --- |
+| `entries` | One item per measured day with `date` and `weight_kg`, oldest first. If a day has several measurements, the last one counts. Days without a measurement are absent. |
+| `change_kg` | Last entry minus first entry, unrounded. Negative means a loss. Null if fewer than two days were measured. |
+
+Unlike the averages, `weight` includes today if it is in the range. `change_kg` compares two single days, so it says nothing about the days between them.
+
+The flag costs one more request, three instead of two, not counting logins and token renewals. A measurement outside the range or outside 20 to 500 kg makes the whole call return `DIARY_ERROR`, even if a later one on that day is valid. The same applies if the weight cannot be read. The rest of the review remains available without the flag. Weight has only been tested with synthetic data and [never read live](live.md#reading).
 
 ## Recent foods
 

@@ -1,6 +1,6 @@
 ---
 name: yazio-butler
-description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, product search, meal ideas from recent foods, confirmed meal logging and undo.
+description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, product search, meal ideas from recent foods, confirmed meal logging and undo.
 ---
 
 # Diary workflow
@@ -28,6 +28,13 @@ The rules above apply to every step. For relative dates such as yesterday, call 
 3. Compare a day's calories only with its own kcal_goal, and protein grams only with protein_goal_g. Report protein_goal_days as a count out of logged_days, such as 1 of 3 days. Skip a comparison if either value is null, and skip the count if logged_days is 0.
 4. If average is null, say that the range has no logged past days to average, not that nothing was logged.
 5. If a day is in_progress and its consumed is not null, report it separately as today so far.
+
+**Calories and weight**
+
+1. If the user asks about weight, call period once with include_weight. Never set it otherwise.
+2. Report change_kg, rounded to one decimal, with the dates of the first and last entries and the number of measured days. If it is null, say that there are too few measured days for a change.
+3. Only describe what was measured. A few measurements are not a trend, so say so instead of naming one. Never forecast weight or claim that calories caused a change.
+4. Give no medical assessment. Never call a weight or a change healthy, unhealthy, good or bad.
 
 **Repeat a meal**
 

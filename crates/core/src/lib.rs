@@ -1,6 +1,6 @@
 //! Shared food diary types. Amounts are in the product's base unit.
 use async_trait::async_trait;
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -67,6 +67,13 @@ pub struct DayTotals {
     pub kcal_goal: Option<f64>,
 }
 
+/// One weight measurement at local time. The [`period`] review validates the values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weighing {
+    pub at: DateTime,
+    pub kg: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DiaryError {
     #[error("authentication failed")]
@@ -89,6 +96,8 @@ pub trait Diary: Send + Sync {
     async fn day(&self, date: Date) -> Result<Day, DiaryError>;
     /// Totals for `start` to `end`, both inclusive. Dates without a record are absent.
     async fn nutrients_daily(&self, start: Date, end: Date) -> Result<Vec<DayTotals>, DiaryError>;
+    /// Every weight measurement from `start` to `end`, both inclusive, in any order.
+    async fn weighings(&self, start: Date, end: Date) -> Result<Vec<Weighing>, DiaryError>;
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError>;
     async fn product(&self, id: Uuid) -> Result<Product, DiaryError>;
     async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError>;
