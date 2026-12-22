@@ -195,8 +195,8 @@ impl<'a> Loader<'a> {
 }
 
 /// Picks the product entries from the mixed list of latest items and tells whether all rows were
-/// readable. Rows of any other type are skipped. If no row is readable, the format itself is
-/// probably not what we expect.
+/// readable. Rows of any other type are skipped, as are recipes and quick entries without a type.
+/// If no row is readable, the format itself is probably not what we expect.
 pub fn logged_products(rows: Vec<Value>) -> Result<(Vec<Logged>, bool), DiaryError> {
     let total = rows.len().min(MAX_ENTRIES);
     let mut unreadable = 0;
@@ -209,6 +209,7 @@ pub fn logged_products(rows: Vec<Value>) -> Result<(Vec<Logged>, bool), DiaryErr
                 None => unreadable += 1,
             },
             Some(_) => {}
+            None if row.is_untyped_recipe_or_quick() => {}
             None => unreadable += 1,
         }
     }
@@ -330,6 +331,18 @@ impl Record {
             meal: self.required("daytime")?,
             at: self.time()?,
         })
+    }
+
+    /// The type of recipes and quick entries is optional. Anything with a product ID is a product.
+    fn is_untyped_recipe_or_quick(&mut self) -> bool {
+        let absent = |key| self.value.get(key).is_none_or(Value::is_null);
+        if !absent("type") || !absent("product_id") {
+            return false;
+        }
+        let has_nutrients = self.value.get("nutrients").is_some_and(Value::is_object);
+        let recipe =
+            self.id("recipe_id").is_some() && self.number("portion_count", MAX_AMOUNT).is_some();
+        recipe || (has_nutrients && self.name().is_some())
     }
 
     /// A meal belongs to a date, so without the expected date it is unknown.

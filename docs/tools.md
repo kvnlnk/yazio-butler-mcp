@@ -60,7 +60,7 @@ Each item in `products` has the fields of a `find_food` product and three more.
 
 Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
 
-The first call costs one request plus one per product, at most 16. Product details then stay in memory until the server stops, so repeating the call costs one request. Only this tool uses them. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. Only this tool uses the stored details. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
 
 ## Example meal
 

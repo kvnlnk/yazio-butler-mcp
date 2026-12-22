@@ -1108,9 +1108,40 @@ async fn recent_foods_skip_recipes_quick_entries_and_unknown_types() {
 }
 
 #[tokio::test]
+async fn recent_foods_skip_recipes_and_quick_entries_without_a_type() {
+    let quick = json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}});
+    for row in [eaten_recipe(1.5), eaten(quick)] {
+        for (rows, expected) in [
+            (json!([row]), vec![]),
+            (
+                json!([row, latest(1, 50.0, "dinner", "2026-12-17 19:00:00")]),
+                vec![1],
+            ),
+        ] {
+            let (server, yazio) = signed_in().await;
+            mock_get(&server, LATEST, rows).await;
+            mock_get(&server, &product_route(1), hit(1)).await;
+            let recent = yazio.recent_foods(None).await.unwrap();
+            assert!(recent.complete, "{row}");
+            assert_eq!(product_ids(&recent), expected, "{row}");
+            assert_eq!(data_requests(&server).await.len(), 1 + expected.len());
+        }
+    }
+}
+
+#[tokio::test]
 async fn recent_foods_report_unreadable_rows_unless_all_are_unreadable() {
     let good = || latest(1, 50.0, "dinner", "2026-12-17 19:00:00");
-    let mut bad = vec![json!("?"), json!({"type": 7})];
+    let mut bad = vec![
+        json!("?"),
+        json!({"type": 7}),
+        // Without a type, a row must look like a recipe or a quick entry and not like a product.
+        eaten(json!({})),
+        eaten(json!({"recipe_id": RECIPE})),
+        eaten(json!({"name": "Cake"})),
+        eaten(json!({"product_id": "?", "name": "Skyr", "nutrients": {}})),
+        eaten(json!({"type": 7, "recipe_id": RECIPE, "portion_count": 1})),
+    ];
     for (field, value) in [
         ("product_id", json!("not-a-uuid")),
         ("product_id", json!(Uuid::nil())),
