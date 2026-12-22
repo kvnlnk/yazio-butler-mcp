@@ -7,8 +7,9 @@ use jiff::{ToSpan, civil::Date};
 use uuid::Uuid;
 
 use crate::exercise::{Activity, Exercise, Exercises};
-use crate::intake::{Intake, Intakes};
+use crate::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use crate::recent::{Logged, RecentFood, RecentFoods, rank};
+use crate::saved::{NameFilter, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
 use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit, Weighing};
 
 const fn fixture_id(n: u128) -> Uuid {
@@ -54,13 +55,54 @@ const ACTIVITY: Activity = Activity {
     kcal: Some(210.0),
 };
 
+const CHILI: Uuid = fixture_id(0x201);
+const PANCAKES: Uuid = fixture_id(0x202);
+
+/// Recipe, name and kcal, protein, carbs and fat per portion.
+const RECIPES: [(Uuid, &str, [f64; 4]); 2] = [
+    (CHILI, "Bean chili", [420.0, 22.0, 52.0, 10.0]),
+    (PANCAKES, "Oat pancakes", [350.0, 18.0, 45.0, 9.0]),
+];
+
+/// One part of a saved meal, or a favorite.
+#[derive(Clone, Copy)]
+enum Saved {
+    /// Product and amount.
+    Product(Uuid, f64),
+    /// Recipe and portions.
+    Recipe(Uuid, f64),
+    /// Name and kcal.
+    Quick(&'static str, f64),
+}
+
+const SAVED_MEALS: [(&str, &[Saved]); 2] = [
+    (
+        "Quick breakfast",
+        &[
+            Saved::Product(OATS, 60.0),
+            Saved::Product(MILK, 250.0),
+            Saved::Product(BANANA, 120.0),
+        ],
+    ),
+    (
+        "Lunch box",
+        &[
+            Saved::Product(BREAD, 100.0),
+            Saved::Recipe(CHILI, 0.5),
+            Saved::Quick("Dressing", 90.0),
+        ],
+    ),
+];
+
+const FAVORITES: [Saved; 2] = [Saved::Product(SKYR, 200.0), Saved::Recipe(CHILI, 1.5)];
+
 struct Food {
     product: Product,
     aliases: &'static str,
 }
 
 /// In-memory [`Diary`] with a small catalogue, one breakfast on `today`, a few earlier meals, some
-/// weight measurements and a little exercise.
+/// weight measurements, a little exercise and a few saved foods.
 pub struct Demo {
     today: Date,
     foods: Vec<Food>,
@@ -106,6 +148,33 @@ impl Demo {
             .map(|food| &food.product)
             .find(|product| product.id == id)
             .ok_or(DiaryError::NotFound)
+    }
+
+    fn saved(&self, saved: Saved) -> Result<Intake, DiaryError> {
+        Ok(match saved {
+            Saved::Product(id, amount) => Intake::of_product(self.find(id)?, amount),
+            Saved::Recipe(id, portions) => {
+                let (_, name, per_portion) = RECIPES
+                    .into_iter()
+                    .find(|(recipe, ..)| *recipe == id)
+                    .ok_or(DiaryError::NotFound)?;
+                Intake {
+                    name: Some(name.to_owned()),
+                    recipe_id: Some(id),
+                    portions: Some(portions),
+                    nutrients: Nutrients::from(nutrition(per_portion)).scaled(portions),
+                    ..Intake::new(IntakeKind::Recipe)
+                }
+            }
+            Saved::Quick(name, kcal) => Intake {
+                name: Some(name.to_owned()),
+                nutrients: Nutrients {
+                    kcal: Some(kcal),
+                    ..Nutrients::default()
+                },
+                ..Intake::new(IntakeKind::Quick)
+            },
+        })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Vec<Entry>>, DiaryError> {
@@ -242,6 +311,51 @@ impl Diary for Demo {
         Ok(RecentFoods {
             complete: true,
             products,
+        })
+    }
+
+    /// The fixtures stay below [`crate::saved::MAX_SAVED`], so nothing is ever cut off.
+    async fn saved_foods(
+        &self,
+        kind: SavedKind,
+        name: Option<&str>,
+    ) -> Result<SavedFoods, DiaryError> {
+        let filter = NameFilter::new(name);
+        Ok(match kind {
+            SavedKind::Meals => {
+                let meals = SAVED_MEALS
+                    .into_iter()
+                    .filter(|(name, _)| filter.matches(Some(name)))
+                    .map(|(name, items)| {
+                        let items = items.iter().map(|item| self.saved(*item));
+                        Ok(SavedMeal {
+                            name: Some(name.to_owned()),
+                            items: items.collect::<Result<_, DiaryError>>()?,
+                        })
+                    })
+                    .collect::<Result<_, DiaryError>>()?;
+                SavedFoods::meals(true, meals)
+            }
+            SavedKind::Recipes => {
+                let recipes = RECIPES
+                    .into_iter()
+                    .filter(|(_, name, _)| filter.matches(Some(name)))
+                    .map(|(recipe_id, name, per_portion)| SavedRecipe {
+                        recipe_id,
+                        name: Some(name.to_owned()),
+                        per_portion: nutrition(per_portion).into(),
+                    })
+                    .collect();
+                SavedFoods::recipes(true, recipes)
+            }
+            SavedKind::Favorites => {
+                let mut favorites = FAVORITES
+                    .into_iter()
+                    .map(|favorite| self.saved(favorite))
+                    .collect::<Result<Vec<_>, _>>()?;
+                favorites.retain(|row| filter.matches(row.name.as_deref()));
+                SavedFoods::favorites(true, favorites)
+            }
         })
     }
 
@@ -466,6 +580,30 @@ mod tests {
         assert_eq!(recent.products[0].times_logged, 100);
         let breakfast = demo.recent_foods(Some(Meal::Breakfast)).await.unwrap();
         assert_eq!(breakfast.products, []);
+    }
+
+    #[tokio::test]
+    async fn saved_foods_cover_every_kind_and_respect_the_filter() {
+        let demo = Demo::new(today());
+        for (kind, name, expected) in [
+            (SavedKind::Meals, None, vec!["Quick breakfast", "Lunch box"]),
+            (SavedKind::Meals, Some("LUNCH"), vec!["Lunch box"]),
+            (SavedKind::Meals, Some("dressing"), vec![]),
+            (SavedKind::Recipes, None, vec!["Bean chili", "Oat pancakes"]),
+            (SavedKind::Recipes, Some("oat"), vec!["Oat pancakes"]),
+            (SavedKind::Recipes, Some("pizza"), vec![]),
+            (SavedKind::Favorites, None, vec!["Skyr Natur", "Bean chili"]),
+            (SavedKind::Favorites, Some("chili"), vec!["Bean chili"]),
+            (SavedKind::Favorites, Some("pizza"), vec![]),
+        ] {
+            let saved = demo.saved_foods(kind, name).await.unwrap();
+            assert!(saved.complete);
+            let meals = saved.meals.into_iter().flatten().map(|row| row.name);
+            let recipes = saved.recipes.into_iter().flatten().map(|row| row.name);
+            let favorites = saved.favorites.into_iter().flatten().map(|row| row.name);
+            let names: Vec<_> = meals.chain(recipes).chain(favorites).flatten().collect();
+            assert_eq!(names, expected, "{kind:?} {name:?}");
+        }
     }
 
     #[tokio::test]

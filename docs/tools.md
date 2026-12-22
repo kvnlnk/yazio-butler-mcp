@@ -8,6 +8,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `period` | Required `start` and `end`, both inclusive. Optional `include_weight` (default false) | One entry per date plus a summary. At most 31 days, ending today or earlier. With `include_weight`, also the weight. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
+| `saved_foods` | Required `kind`, either `meals`, `recipes` or `favorites`. Optional `name` | Up to 15 saved meals, own recipes or favorites. See [Saved foods](#saved-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
 
@@ -20,6 +21,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `kind` | `product`, `recipe` or `quick`. |
 | `meal`, `name`, `brand` | As logged. Only some products have a brand. |
 | `product_id`, `unit` | Products only. |
+| `recipe_id` | Recipes only. `log_meal` does not accept it. |
 | `amount` | Products only, in `unit`. |
 | `portions` | Recipes only. |
 | `nutrients` | `kcal`, `protein_g`, `carbs_g` and `fat_g` for the whole intake. Each can be absent. |
@@ -93,6 +95,26 @@ Products are ordered by `times_logged`, then by the latest entry. With `meal`, e
 The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again.
 
 On one account, sampled live results [matched `day`](live.md#follow-up-test). The order of the underlying list, the limit of 100 and the counts have not been checked independently.
+
+## Saved foods
+
+`saved_foods` reads what you have saved in YAZIO. It never creates, changes or deletes any of it, and Butler keeps no templates of its own. The result contains `complete` and one list named after the requested `kind`.
+
+| List | Each item |
+| --- | --- |
+| `meals` | `name` and `items`. Items have the fields of a [day entry](#day-entries) without `meal`. |
+| `recipes` | `recipe_id`, `name` and `per_portion` with `kcal`, `protein_g`, `carbs_g` and `fat_g` for one portion. |
+| `favorites` | A product or recipe with the fields of a day entry without `meal`. Products and recipes alternate. |
+
+In `meals` and `favorites`, `amount` is the saved quantity of a product in its `unit`, and `portions` is the saved number of recipe portions. `nutrients` always belong to that whole quantity, not to 100 g or one portion. Quick items have only a name and nutrients. Unknown fields are omitted.
+
+With `name`, only meals, recipes or favorites whose name contains every word are returned, ignoring case. The words can be in any order. The names of items inside a meal are not searched. The filter runs locally, so the text is not sent to YAZIO.
+
+A call returns at most 15 meals, recipes or favorites. `complete` is false if there may be more, or if a name, item or detail could not be read. Rows whose details are missing keep their ID and quantity. With `name`, rows of unknown name are left out instead. If no row of the list is readable or authentication fails, the call returns `DIARY_ERROR`. If only one of the two favorites lists can be read, it is returned with `complete: false`.
+
+Each call reads one list, or two for `favorites`, and then at most 40 products and recipes in total. Each of them is requested at most once per call, even if it fails, and nothing is cached between calls. Meals are filtered before any details are loaded. Recipes and favorites have no name in their lists, so a filter has to load details first and can reach the limit before it finds everything. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401.
+
+To log a saved meal, pass the `product_id`, `amount` and `unit` of its product items to `log_meal`, at most 12 at a time. Recipes and quick items cannot be logged yet. Saved foods have only been tested with synthetic data and [never read live](live.md#reading).
 
 ## Example meal
 

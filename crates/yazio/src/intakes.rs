@@ -20,7 +20,7 @@ use crate::{CONSUMED_ITEMS, MAX_AMOUNT, date_query};
 /// Largest believable nutrient value. It also keeps scaled values finite.
 const MAX_NUTRIENT: f64 = 1_000_000.0;
 
-const LISTS: [(&str, IntakeKind); 3] = [
+pub const LISTS: [(&str, IntakeKind); 3] = [
     ("products", IntakeKind::Product),
     ("recipe_portions", IntakeKind::Recipe),
     ("simple_products", IntakeKind::Quick),
@@ -28,13 +28,13 @@ const LISTS: [(&str, IntakeKind); 3] = [
 
 /// What a product or recipe record says about itself. The default stands for a failed load.
 #[derive(Clone, Default)]
-struct Details {
-    complete: bool,
-    name: Option<String>,
+pub struct Details {
+    pub complete: bool,
+    pub name: Option<String>,
     brand: Option<String>,
     unit: Option<Unit>,
     /// Per g or ml for products, per portion for recipes.
-    nutrients: Nutrients,
+    pub nutrients: Nutrients,
 }
 
 impl Details {
@@ -81,11 +81,21 @@ impl fmt::Debug for Cache {
 pub struct Loader<'a> {
     http: &'a Http,
     cache: &'a mut Cache,
+    /// How many more records may be requested. Beyond that, unknown records count as failed.
+    budget: usize,
 }
 
 impl<'a> Loader<'a> {
     pub fn new(http: &'a Http, cache: &'a mut Cache) -> Self {
-        Self { http, cache }
+        Self::with_budget(http, cache, usize::MAX)
+    }
+
+    pub fn with_budget(http: &'a Http, cache: &'a mut Cache, budget: usize) -> Self {
+        Self {
+            http,
+            cache,
+            budget,
+        }
     }
 
     /// Adds product details to ranked usages. `complete` tells whether all entries were readable.
@@ -108,40 +118,47 @@ impl<'a> Loader<'a> {
 
     pub async fn intakes(&mut self, date: Date) -> Result<Intakes, DiaryError> {
         let query = [("date", date_query(date)?)];
-        let mut body: Map<String, Value> = self.http.get(CONSUMED_ITEMS, &query).await?;
-        let lists = LISTS.map(|(key, kind)| (kind, body.remove(key)));
-        if !lists
+        let body: Map<String, Value> = self.http.get(CONSUMED_ITEMS, &query).await?;
+        if !LISTS
             .iter()
-            .any(|(_, list)| matches!(list, Some(Value::Array(_))))
+            .any(|(key, _)| body.get(*key).is_some_and(Value::is_array))
         {
             return Err(DiaryError::InvalidResponse);
         }
+        self.rows(body, Some(date)).await
+    }
+
+    /// Describes the items of all three [`LISTS`]. Only items consumed on a date have a meal.
+    pub async fn rows(
+        &mut self,
+        mut lists: Map<String, Value>,
+        date: Option<Date>,
+    ) -> Result<Intakes, DiaryError> {
         let mut complete = true;
         let mut entries = Vec::new();
-        for (kind, list) in lists {
-            let Some(Value::Array(items)) = list else {
+        for (key, kind) in LISTS {
+            let Some(Value::Array(items)) = lists.remove(key) else {
                 complete = false;
                 continue;
             };
             for item in items {
                 let mut item = Record::new(item);
-                entries.push(self.intake(kind, &mut item, date).await?);
+                let meal = date.and_then(|date| item.meal(date));
+                let row = self.item(kind, &mut item).await?;
+                entries.push(Intake { meal, ..row });
                 complete &= item.complete;
             }
         }
         Ok(Intakes { complete, entries })
     }
 
-    async fn intake(
+    /// Everything about an item except its meal.
+    pub async fn item(
         &mut self,
         kind: IntakeKind,
         item: &mut Record,
-        date: Date,
     ) -> Result<Intake, DiaryError> {
-        let mut row = Intake {
-            meal: item.meal(date),
-            ..Intake::new(kind)
-        };
+        let mut row = Intake::new(kind);
         let (details, factor) = match kind {
             IntakeKind::Product => {
                 row.product_id = item.id("product_id");
@@ -150,9 +167,9 @@ impl<'a> Loader<'a> {
                 (details, row.amount)
             }
             IntakeKind::Recipe => {
-                let id = item.id("recipe_id");
+                row.recipe_id = item.id("recipe_id");
                 row.portions = item.number("portion_count", MAX_AMOUNT);
-                let details = self.load("recipes", id, recipe).await?;
+                let details = self.load("recipes", row.recipe_id, recipe).await?;
                 (details, row.portions)
             }
             IntakeKind::Quick => {
@@ -171,7 +188,7 @@ impl<'a> Loader<'a> {
         Ok(row)
     }
 
-    async fn load(
+    pub async fn load(
         &mut self,
         collection: &str,
         id: Option<Uuid>,
@@ -184,6 +201,10 @@ impl<'a> Loader<'a> {
         if let Some(known) = self.cache.0.get(&path) {
             return Ok(known.clone());
         }
+        let Some(budget) = self.budget.checked_sub(1) else {
+            return Ok(Details::default());
+        };
+        self.budget = budget;
         let details = match self.http.find(&path).await {
             Ok(body) => parse(Record::new(body)),
             Err(DiaryError::Authentication) => return Err(DiaryError::Authentication),
@@ -243,7 +264,7 @@ fn product(mut record: Record) -> Details {
     }
 }
 
-fn recipe(mut record: Record) -> Details {
+pub fn recipe(mut record: Record) -> Details {
     let name = record.name();
     let nutrients = record.nutrients(Macros::Required);
     Details {
@@ -262,13 +283,13 @@ enum Macros {
 }
 
 /// Reads a JSON object field by field and remembers whether anything was unusable.
-struct Record {
-    value: Value,
-    complete: bool,
+pub struct Record {
+    pub value: Value,
+    pub complete: bool,
 }
 
 impl Record {
-    fn new(value: Value) -> Self {
+    pub fn new(value: Value) -> Self {
         Self {
             value,
             complete: true,
@@ -299,12 +320,12 @@ impl Record {
             .and_then(crate::wire::non_blank)
     }
 
-    fn name(&mut self) -> Option<String> {
+    pub fn name(&mut self) -> Option<String> {
         let name = self.text("name");
         self.require(name)
     }
 
-    fn id(&mut self, key: &str) -> Option<Uuid> {
+    pub fn id(&mut self, key: &str) -> Option<Uuid> {
         let id = self.optional(key).filter(|id: &Uuid| !id.is_nil());
         self.require(id)
     }

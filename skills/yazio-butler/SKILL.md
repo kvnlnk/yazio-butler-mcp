@@ -1,6 +1,6 @@
 ---
 name: yazio-butler
-description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, training and steps, product search, meal ideas from recent foods, confirmed meal logging and undo.
+description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, training and steps, product search, meal ideas from recent foods, saved meals, recipes and favorites, confirmed meal logging and undo.
 ---
 
 # Diary workflow
@@ -48,6 +48,12 @@ The rules above apply to every step. For relative dates such as yesterday, call 
 1. Call day with the source date and include_entries, then select the entries of the requested meal. If there are none, say so and stop.
 2. Name what cannot be repeated and ask whether to continue without it.
 3. Call log_meal with the target date and meal, copying product_id, amount and unit.
+
+**Log a saved meal**
+
+1. Call saved_foods with kind set to meals and the name. If several match, ask which one. If complete is false, say that some may be missing.
+2. Name the recipe, quick and incomplete items that cannot be logged yet, and ask whether to continue without them.
+3. Call log_meal with the target date and meal, copying product_id, amount and unit of the product items.
 
 **Add a missed meal**
 

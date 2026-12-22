@@ -12,7 +12,7 @@ claude mcp add yazio -- /absolute/path/to/yazio-butler serve --demo
 
 Everything after `--` is the command that Claude Code starts. By default the registration applies only to you and the current project directory. Add `--scope user` before `yazio` to use it in every directory.
 
-Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected with six tools. Then try the following.
+Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected with seven tools. Then try the following.
 
 1. Ask for today's totals. The sample diary starts at 369 kcal.
 2. Ask to log 150 g of Skyr Natur as a snack. Decline Butler's form and check that the total is still 369 kcal.
@@ -42,7 +42,7 @@ claude mcp remove yazio
 claude mcp add yazio -- /absolute/path/to/yazio-butler serve --read-only
 ```
 
-Start a new session from the shell with the credentials. `/mcp` should now show four tools: `day`, `period`, `find_food` and `recent_foods`. Compare a few days with the app before going further.
+Start a new session from the shell with the credentials. `/mcp` should now show five tools: `day`, `period`, `find_food`, `recent_foods` and `saved_foods`. Compare a few days with the app before going further.
 
 ## Enable writes
 
@@ -61,10 +61,10 @@ The mode is part of the registered command, so switching always means removing `
 
 | Arguments | Diary | Tools |
 | --- | --- | --- |
-| `serve --demo` | Synthetic, reset on every start | All six |
-| `serve --demo --read-only` | Synthetic, reset on every start | Four read tools |
-| `serve --read-only` | YAZIO | Four read tools |
-| `serve --allow-writes` | YAZIO | All six |
+| `serve --demo` | Synthetic, reset on every start | All seven |
+| `serve --demo --read-only` | Synthetic, reset on every start | Five read tools |
+| `serve --read-only` | YAZIO | Five read tools |
+| `serve --allow-writes` | YAZIO | All seven |
 
 `--allow-writes` cannot be combined with `--demo` or `--read-only`. Without any of these options, `serve` is live and read-only. Switching keeps the [local journal](../SECURITY.md) of live writes, so you can still undo them once writes are enabled again.
 

@@ -1,15 +1,19 @@
 //! Exercises the adapter against a local mock server; nothing here reaches YAZIO.
+use std::collections::HashSet;
 use std::time::Duration;
 
 use butler_core::exercise::{Activity, Exercise, Exercises};
 use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, Period, PeriodError, review};
 use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
+use butler_core::saved::{MAX_SAVED, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
 use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::Date;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
+use wiremock::matchers::{
+    body_json, body_partial_json, header, method, path, path_regex, query_param,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{MAX_BATCH, MAX_SEARCH_RESULTS, Yazio};
@@ -1009,6 +1013,7 @@ async fn intakes_cover_every_kind_and_load_each_detail_once() {
         ..row(IntakeKind::Product, "Skyr", nutrients)
     };
     let recipe = |portions, nutrients| Intake {
+        recipe_id: Some(RECIPE),
         portions: Some(portions),
         ..row(IntakeKind::Recipe, "Chili", nutrients)
     };
@@ -1063,6 +1068,7 @@ async fn failed_details_leave_incomplete_rows_and_are_not_requested_again() {
         };
         let recipe = Intake {
             meal: Some(Meal::Breakfast),
+            recipe_id: Some(RECIPE),
             portions: Some(1.5),
             ..Intake::new(IntakeKind::Recipe)
         };
@@ -1466,6 +1472,556 @@ async fn recent_foods_fail_without_a_list_or_authentication() {
         .await;
     let result = yazio.recent_foods(None).await;
     assert_eq!(result, Err(DiaryError::Authentication));
+}
+
+// --- Saved foods ---
+
+const MEALS: &str = "/user/meals";
+const RECIPES: &str = "/user/recipes";
+const FAVORITE_PRODUCTS: &str = "/user/favorites/product";
+const FAVORITE_RECIPES: &str = "/user/favorites/recipe";
+
+fn saved_meal(name: &str, products: Value, recipes: Value, quick: Value) -> Value {
+    let mut meal = items(products, recipes, quick);
+    meal["id"] = json!(ENTRY);
+    meal["name"] = json!(name);
+    meal
+}
+
+fn saved_product(n: u128, amount: f64) -> Value {
+    json!({"product_id": Uuid::from_u128(n), "amount": amount, "serving": null})
+}
+
+fn saved_recipe(n: u128, portions: f64) -> Value {
+    json!({"recipe_id": Uuid::from_u128(n), "portion_count": portions})
+}
+
+/// Favorites have an ID of their own, which must never be used to load anything.
+fn favorite(mut row: Value) -> Value {
+    row["id"] = json!(ENTRY);
+    row
+}
+
+/// Answers every detail request with the same product or recipe.
+async fn mock_details(server: &MockServer) {
+    for (route, body) in [("products", hit(1)), ("recipes", recipe())] {
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^/v15/{route}/[0-9a-f-]+$")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+}
+
+/// Reads saved foods from these lists and returns the paths of all detail requests.
+async fn read_saved(
+    kind: SavedKind,
+    name: Option<&str>,
+    lists: &[(&str, &Value)],
+) -> (Result<SavedFoods, DiaryError>, Vec<String>) {
+    let (server, yazio) = signed_in().await;
+    for (route, body) in lists {
+        mock_get(&server, route, (*body).clone()).await;
+    }
+    mock_details(&server).await;
+    let result = yazio.saved_foods(kind, name).await;
+    let mut requests = data_requests(&server).await;
+    requests.retain(|path| !path.starts_with("/v15/user/"));
+    (result, requests)
+}
+
+fn chili_portions(portions: f64) -> Intake {
+    Intake {
+        recipe_id: Some(RECIPE),
+        name: Some("Chili".into()),
+        portions: Some(portions),
+        nutrients: Nutrients {
+            kcal: Some(400.0 * portions),
+            protein_g: Some(30.0 * portions),
+            carbs_g: Some(40.0 * portions),
+            fat_g: Some(10.0 * portions),
+        },
+        ..Intake::new(IntakeKind::Recipe)
+    }
+}
+
+fn skyr_grams(amount: f64) -> Intake {
+    Intake {
+        product_id: Some(PRODUCT),
+        name: Some("Skyr".into()),
+        brand: Some("Dairy".into()),
+        unit: Some(Unit::G),
+        amount: Some(amount),
+        nutrients: Nutrients {
+            kcal: Some(0.5 * amount),
+            protein_g: Some(0.25 * amount),
+            carbs_g: Some(0.125 * amount),
+            fat_g: Some(0.0),
+        },
+        ..Intake::new(IntakeKind::Product)
+    }
+}
+
+#[tokio::test]
+async fn saved_meals_describe_every_item_and_load_each_record_once() {
+    let quick = json!([{"name": "Cake", "nutrients": {"energy.energy": 250.0}}]);
+    let body = json!([
+        saved_meal(
+            "Lunch",
+            json!([saved_product(0x10, 200.0), saved_product(0x10, 100.0)]),
+            json!([saved_recipe(0x30, 1.5)]),
+            quick,
+        ),
+        saved_meal(
+            "Dinner",
+            json!([saved_product(0x10, 50.0)]),
+            json!([saved_recipe(0x30, 0.5)]),
+            json!([]),
+        ),
+    ]);
+    let (saved, details) = read_saved(SavedKind::Meals, None, &[(MEALS, &body)]).await;
+    let cake = Intake {
+        name: Some("Cake".into()),
+        nutrients: Nutrients {
+            kcal: Some(250.0),
+            ..Default::default()
+        },
+        ..Intake::new(IntakeKind::Quick)
+    };
+    let meal = |name: &str, items| SavedMeal {
+        name: Some(name.into()),
+        items,
+    };
+    let expected = vec![
+        meal(
+            "Lunch",
+            vec![
+                skyr_grams(200.0),
+                skyr_grams(100.0),
+                chili_portions(1.5),
+                cake,
+            ],
+        ),
+        meal("Dinner", vec![skyr_grams(50.0), chili_portions(0.5)]),
+    ];
+    assert_eq!(saved, Ok(SavedFoods::meals(true, expected)));
+    assert_eq!(
+        details,
+        [
+            format!("/v15/products/{PRODUCT}"),
+            format!("/v15/recipes/{RECIPE}")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn saved_meals_are_filtered_by_name_before_details_are_loaded() {
+    let one =
+        |name: &str, n| saved_meal(name, json!([saved_product(n, 1.0)]), json!([]), json!([]));
+    let body = json!([one("Quick Lunch", 1), one("Dinner", 2), one("LUNCH Box", 3)]);
+    for (filter, names, loaded) in [
+        ("lunch", vec!["Quick Lunch", "LUNCH Box"], vec![1, 3]),
+        (" box  lunch ", vec!["LUNCH Box"], vec![3]),
+        ("pizza", vec![], vec![]),
+    ] {
+        let lists = [(MEALS, &body)];
+        let (saved, details) = read_saved(SavedKind::Meals, Some(filter), &lists).await;
+        let saved = saved.unwrap();
+        assert!(saved.complete);
+        let meals = saved.meals.unwrap();
+        let found: Vec<_> = meals.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert_eq!(found, names, "{filter}");
+        let expected: Vec<_> = loaded
+            .into_iter()
+            .map(|n| format!("/v15{}", product_route(n)))
+            .collect();
+        assert_eq!(details, expected, "{filter}");
+    }
+}
+
+#[tokio::test]
+async fn saved_foods_return_at_most_15_entries_and_say_so() {
+    for (total, complete) in [(15, true), (16, false)] {
+        let meals: Vec<_> = (1..=total)
+            .map(|n| {
+                saved_meal(
+                    "Lunch",
+                    json!([saved_product(n, 1.0)]),
+                    json!([]),
+                    json!([]),
+                )
+            })
+            .collect();
+        let recipes: Vec<_> = (1..=total).map(Uuid::from_u128).collect();
+        // One recipe among many products still gets a place.
+        let products: Vec<_> = (2..=total)
+            .map(|n| favorite(saved_product(n, 1.0)))
+            .collect();
+        let favorite_recipes = json!([favorite(saved_recipe(0x30, 1.5))]);
+        let (meals, recipes, products) = (json!(meals), json!(recipes), json!(products));
+        let lists = [
+            (MEALS, &meals),
+            (RECIPES, &recipes),
+            (FAVORITE_PRODUCTS, &products),
+            (FAVORITE_RECIPES, &favorite_recipes),
+        ];
+        for kind in [SavedKind::Meals, SavedKind::Recipes, SavedKind::Favorites] {
+            for name in [None, Some("l")] {
+                // Everything but the product name contains an l.
+                if name.is_some() && kind == SavedKind::Favorites {
+                    continue;
+                }
+                let (saved, details) = read_saved(kind, name, &lists).await;
+                let saved = saved.unwrap();
+                assert_eq!(saved.complete, complete, "{kind:?} {total}");
+                assert_eq!(count(&saved), MAX_SAVED, "{kind:?} {total}");
+                assert_eq!(details.len(), MAX_SAVED, "{kind:?} {total}");
+                if let Some(favorites) = saved.favorites {
+                    assert!(favorites.contains(&chili_portions(1.5)));
+                }
+            }
+        }
+    }
+}
+
+fn count(saved: &SavedFoods) -> usize {
+    let lens = [
+        saved.meals.as_ref().map(Vec::len),
+        saved.recipes.as_ref().map(Vec::len),
+        saved.favorites.as_ref().map(Vec::len),
+    ];
+    // Only the requested list is present.
+    assert_eq!(lens.iter().flatten().count(), 1);
+    lens.into_iter().flatten().sum()
+}
+
+#[tokio::test]
+async fn saved_meals_share_40_detail_requests_across_kinds_and_meals() {
+    // Each meal has seven products and one recipe of its own, then a repeated product.
+    let meal = |n: u128| {
+        let mut products: Vec<_> = (0..7).map(|i| saved_product(n * 100 + i, 1.0)).collect();
+        products.push(saved_product(100, 1.0));
+        saved_meal(
+            "Lunch",
+            json!(products),
+            json!([saved_recipe(n * 100, 1.0)]),
+            json!([]),
+        )
+    };
+    for (total, complete) in [(5, true), (6, false)] {
+        let body = json!((1..=total).map(meal).collect::<Vec<_>>());
+        let (saved, details) = read_saved(SavedKind::Meals, None, &[(MEALS, &body)]).await;
+        let saved = saved.unwrap();
+        assert_eq!(saved.complete, complete);
+        assert_eq!(details.len(), 40);
+        let unique: HashSet<_> = details.iter().collect();
+        assert_eq!(unique.len(), 40);
+        let meals = saved.meals.unwrap();
+        assert_eq!(meals.len(), total as usize);
+        if !complete {
+            // The rows keep their ID and amount, and known details are still used.
+            let items = &meals[5].items;
+            assert_eq!(items.len(), 9);
+            let unread = Intake {
+                product_id: Some(Uuid::from_u128(600)),
+                amount: Some(1.0),
+                ..Intake::new(IntakeKind::Product)
+            };
+            assert_eq!(items[0], unread);
+            assert_eq!(items[7].name.as_deref(), Some("Skyr"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn name_filters_on_recipes_and_favorites_stop_after_40_details() {
+    for (total, complete) in [(40, true), (41, false)] {
+        let ids = json!((1..=total).map(Uuid::from_u128).collect::<Vec<_>>());
+        let products: Vec<_> = (2..=total)
+            .map(|n| favorite(saved_product(n, 1.0)))
+            .collect();
+        let products = json!(products);
+        let recipes = json!([favorite(saved_recipe(0x30, 1.5))]);
+        let lists = [
+            (RECIPES, &ids),
+            (FAVORITE_PRODUCTS, &products),
+            (FAVORITE_RECIPES, &recipes),
+        ];
+        for (kind, name, found) in [
+            (SavedKind::Recipes, "pizza", 0),
+            (SavedKind::Favorites, "chili", 1),
+        ] {
+            let (saved, details) = read_saved(kind, Some(name), &lists).await;
+            let saved = saved.unwrap();
+            assert_eq!(saved.complete, complete, "{kind:?} {total}");
+            assert_eq!(count(&saved), found);
+            assert_eq!(details.len(), 40);
+        }
+    }
+}
+
+#[tokio::test]
+async fn saved_recipes_are_listed_once_with_nutrients_per_portion() {
+    let body = json!([RECIPE, RECIPE]);
+    let (saved, details) = read_saved(SavedKind::Recipes, None, &[(RECIPES, &body)]).await;
+    let chili = SavedRecipe {
+        recipe_id: RECIPE,
+        name: Some("Chili".into()),
+        per_portion: chili_portions(1.0).nutrients,
+    };
+    assert_eq!(saved, Ok(SavedFoods::recipes(true, vec![chili])));
+    assert_eq!(details, [format!("/v15/recipes/{RECIPE}")]);
+}
+
+#[tokio::test]
+async fn favorites_of_both_kinds_keep_their_amounts() {
+    let products = json!([
+        favorite(saved_product(0x10, 150.0)),
+        favorite(saved_product(0x10, 30.0))
+    ]);
+    let recipes = json!([favorite(saved_recipe(0x30, 1.5))]);
+    let lists = [(FAVORITE_PRODUCTS, &products), (FAVORITE_RECIPES, &recipes)];
+    let (saved, details) = read_saved(SavedKind::Favorites, None, &lists).await;
+    let expected = vec![skyr_grams(150.0), chili_portions(1.5), skyr_grams(30.0)];
+    assert_eq!(saved, Ok(SavedFoods::favorites(true, expected)));
+    assert_eq!(details.len(), 2);
+}
+
+#[tokio::test]
+async fn empty_saved_lists_are_complete() {
+    let empty = json!([]);
+    let lists = [
+        (MEALS, &empty),
+        (RECIPES, &empty),
+        (FAVORITE_PRODUCTS, &empty),
+        (FAVORITE_RECIPES, &empty),
+    ];
+    for (kind, expected) in [
+        (SavedKind::Meals, SavedFoods::meals(true, vec![])),
+        (SavedKind::Recipes, SavedFoods::recipes(true, vec![])),
+        (SavedKind::Favorites, SavedFoods::favorites(true, vec![])),
+    ] {
+        for name in [None, Some("lunch")] {
+            let (saved, details) = read_saved(kind, name, &lists).await;
+            assert_eq!(saved, Ok(expected.clone()));
+            assert!(details.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_saved_rows_are_reported_unless_all_are_unreadable() {
+    let good = saved_meal("Lunch", json!([]), json!([]), json!([]));
+    let bad_products = json!([{"product_id": "?", "amount": 1}, saved_product(0x10, 1.0)]);
+    let bad_product = json!([{"product_id": "?", "amount": 1}]);
+    let empty = json!([]);
+    for (kind, lists, listed) in [
+        (SavedKind::Meals, vec![(MEALS, json!(["?", good]))], Some(1)),
+        (SavedKind::Meals, vec![(MEALS, json!(["?", {}]))], None),
+        (SavedKind::Meals, vec![(MEALS, json!({}))], None),
+        (
+            SavedKind::Recipes,
+            vec![(RECIPES, json!([7, RECIPE]))],
+            Some(1),
+        ),
+        (SavedKind::Recipes, vec![(RECIPES, json!([7, "?"]))], None),
+        (
+            SavedKind::Favorites,
+            vec![
+                (FAVORITE_PRODUCTS, bad_products),
+                (FAVORITE_RECIPES, empty.clone()),
+            ],
+            Some(1),
+        ),
+        // One readable list is still useful.
+        (
+            SavedKind::Favorites,
+            vec![
+                (FAVORITE_PRODUCTS, bad_product.clone()),
+                (FAVORITE_RECIPES, json!([saved_recipe(0x30, 1.0)])),
+            ],
+            Some(1),
+        ),
+        (
+            SavedKind::Favorites,
+            vec![
+                (FAVORITE_PRODUCTS, bad_product),
+                (FAVORITE_RECIPES, json!({})),
+            ],
+            None,
+        ),
+    ] {
+        let borrowed: Vec<_> = lists.iter().map(|(route, body)| (*route, body)).collect();
+        let (saved, _) = read_saved(kind, None, &borrowed).await;
+        match listed {
+            Some(listed) => {
+                let saved = saved.unwrap();
+                assert!(!saved.complete, "{lists:?}");
+                assert_eq!(count(&saved), listed, "{lists:?}");
+            }
+            None => assert_eq!(saved, Err(DiaryError::InvalidResponse), "{lists:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_parts_of_a_saved_meal_keep_the_rest() {
+    let meal = || {
+        saved_meal(
+            "Lunch",
+            json!([saved_product(0x10, 100.0)]),
+            json!([]),
+            json!([]),
+        )
+    };
+    for (field, value, items) in [
+        ("name", Value::Null, 1),
+        ("products", Value::Null, 0),
+        ("recipe_portions", json!("none"), 1),
+        ("simple_products", json!([{"name": "Cake"}]), 2),
+        ("products", json!([{"product_id": PRODUCT}]), 1),
+    ] {
+        let mut body = meal();
+        body[field] = value;
+        let body = json!([body]);
+        let (saved, _) = read_saved(SavedKind::Meals, None, &[(MEALS, &body)]).await;
+        let saved = saved.unwrap();
+        assert!(!saved.complete, "{field}");
+        let meals = saved.meals.unwrap();
+        assert_eq!(meals[0].items.len(), items, "{field}");
+        assert_eq!(meals[0].name.is_some(), field != "name");
+
+        // Without a name, nobody knows whether the filter would match.
+        let (saved, _) = read_saved(SavedKind::Meals, Some("lunch"), &[(MEALS, &body)]).await;
+        let saved = saved.unwrap();
+        assert!(!saved.complete);
+        assert_eq!(count(&saved), usize::from(field != "name"));
+    }
+}
+
+#[tokio::test]
+async fn failed_saved_details_are_reported_and_not_requested_again() {
+    let products = json!([saved_product(0x10, 1.0), saved_product(0x10, 2.0)]);
+    let recipes = json!([saved_recipe(0x30, 1.0), saved_recipe(0x30, 2.0)]);
+    let meals = json!([saved_meal(
+        "Lunch",
+        products.clone(),
+        recipes.clone(),
+        json!([])
+    )]);
+    let ids = json!([RECIPE]);
+    for status in [403, 404, 429, 500] {
+        for (kind, name, rows, requests) in [
+            (SavedKind::Meals, None, 1, 2),
+            (SavedKind::Recipes, None, 1, 1),
+            (SavedKind::Recipes, Some("chili"), 0, 1),
+            (SavedKind::Favorites, None, 4, 2),
+            (SavedKind::Favorites, Some("chili"), 0, 2),
+        ] {
+            let (server, yazio) = signed_in().await;
+            for (route, body) in [
+                (MEALS, &meals),
+                (RECIPES, &ids),
+                (FAVORITE_PRODUCTS, &products),
+                (FAVORITE_RECIPES, &recipes),
+            ] {
+                mock_get(&server, route, body.clone()).await;
+            }
+            Mock::given(path_regex("^/v15/(products|recipes)/"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(requests)
+                .mount(&server)
+                .await;
+            let saved = yazio.saved_foods(kind, name).await.unwrap();
+            assert!(!saved.complete);
+            assert_eq!(count(&saved), rows, "{kind:?} {status}");
+            if let Some(meals) = saved.meals {
+                let ids: Vec<_> = meals[0].items.iter().map(|i| i.recipe_id).collect();
+                assert_eq!(ids, [None, None, Some(RECIPE), Some(RECIPE)]);
+                assert_eq!(meals[0].items[1].product_id, Some(PRODUCT));
+                assert_eq!(meals[0].items[1].amount, Some(2.0));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_saved_lists_fail_unless_other_favorites_remain() {
+    let empty = json!([]);
+    for (kind, broken, expected) in [
+        (SavedKind::Meals, MEALS, Err(DiaryError::Unavailable)),
+        (SavedKind::Recipes, RECIPES, Err(DiaryError::Unavailable)),
+        (
+            SavedKind::Favorites,
+            FAVORITE_PRODUCTS,
+            Ok(SavedFoods::favorites(false, vec![])),
+        ),
+        (
+            SavedKind::Favorites,
+            FAVORITE_RECIPES,
+            Ok(SavedFoods::favorites(false, vec![])),
+        ),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(path(format!("/v15{broken}")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        for route in [FAVORITE_PRODUCTS, FAVORITE_RECIPES] {
+            mock_get(&server, route, empty.clone()).await;
+        }
+        assert_eq!(yazio.saved_foods(kind, None).await, expected, "{broken}");
+    }
+    let (_server, yazio) = signed_in().await;
+    assert_eq!(
+        yazio.saved_foods(SavedKind::Favorites, None).await,
+        Err(DiaryError::RejectedStatus(404))
+    );
+}
+
+#[tokio::test]
+async fn authentication_errors_abort_saved_foods() {
+    let products = json!([saved_product(1, 1.0), saved_product(2, 1.0)]);
+    let recipes = json!([saved_recipe(0x30, 1.0)]);
+    let meals = json!([saved_meal(
+        "Lunch",
+        products.clone(),
+        recipes.clone(),
+        json!([])
+    )]);
+    let ids = json!([RECIPE, PRODUCT]);
+    let lists = [
+        (MEALS, &meals),
+        (RECIPES, &ids),
+        (FAVORITE_PRODUCTS, &products),
+        (FAVORITE_RECIPES, &recipes),
+    ];
+    // The renewal after a 401 asks a second time, then nothing else is requested.
+    for (kind, refused, requests) in [
+        (SavedKind::Meals, MEALS, 2),
+        (SavedKind::Meals, "/products/", 3),
+        (SavedKind::Recipes, RECIPES, 2),
+        (SavedKind::Recipes, "/recipes/", 3),
+        (SavedKind::Favorites, FAVORITE_PRODUCTS, 2),
+        (SavedKind::Favorites, FAVORITE_RECIPES, 3),
+        (SavedKind::Favorites, "/products/", 4),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(path_regex(format!("^/v15{refused}")))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        for (route, body) in lists {
+            mock_get(&server, route, body.clone()).await;
+        }
+        mock_details(&server).await;
+        assert_eq!(
+            yazio.saved_foods(kind, None).await,
+            Err(DiaryError::Authentication),
+            "{refused}"
+        );
+        assert_eq!(data_requests(&server).await.len(), requests, "{refused}");
+    }
 }
 
 // --- Writes ---

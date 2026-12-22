@@ -232,6 +232,134 @@ async fn breakfast_is_repeated_on_another_date_and_undone() {
 }
 
 #[tokio::test]
+async fn saved_foods_list_every_demo_kind_read_only() {
+    let mut c = Client::start(false, true).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "saved_foods");
+    let tool = tool.unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["required"], json!(["kind"]));
+    let description = tool["description"].as_str().unwrap();
+    assert!(
+        description.contains("log_meal cannot write recipe or quick items yet"),
+        "{tool}"
+    );
+
+    let mut saved = async |args: Value| {
+        let reply = c.call("saved_foods", args).await;
+        reply["result"]["structuredContent"].clone()
+    };
+    let chili = "00000000-0000-4000-8000-000000000201";
+    let meals = saved(json!({"kind":"meals","name":"BOX lunch"})).await;
+    assert_eq!(
+        meals,
+        json!({"complete":true,"meals":[{"name":"Lunch box","items":[
+            {"kind":"product","name":"Vollkornbrot",
+             "product_id":"00000000-0000-4000-8000-000000000007","unit":"g","amount":100.0,
+             "nutrients":{"kcal":210.0,"protein_g":7.0,"carbs_g":38.0,"fat_g":1.5}},
+            {"kind":"recipe","name":"Bean chili","recipe_id":chili,"portions":0.5,
+             "nutrients":{"kcal":210.0,"protein_g":11.0,"carbs_g":26.0,"fat_g":5.0}},
+            {"kind":"quick","name":"Dressing","nutrients":{"kcal":90.0}},
+        ]}]})
+    );
+    let recipes = saved(json!({"kind":"recipes","name":"chili"})).await;
+    assert_eq!(
+        recipes,
+        json!({"complete":true,"recipes":[{"recipe_id":chili,"name":"Bean chili",
+            "per_portion":{"kcal":420.0,"protein_g":22.0,"carbs_g":52.0,"fat_g":10.0}}]})
+    );
+    let favorites = saved(json!({"kind":"favorites"})).await;
+    assert_eq!(favorites["complete"], true);
+    let rows = favorites["favorites"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{favorites}");
+    assert_eq!(
+        (&rows[0]["amount"], &rows[0]["unit"]),
+        (&json!(200.0), &json!("g"))
+    );
+    assert_eq!(
+        (&rows[1]["portions"], &rows[1]["recipe_id"]),
+        (&json!(1.5), &json!(chili))
+    );
+
+    for kind in ["meals", "recipes", "favorites"] {
+        let none = saved(json!({"kind":kind,"name":"pizza"})).await;
+        assert_eq!(none, json!({"complete":true,kind:[]}));
+        let all = saved(json!({"kind":kind})).await;
+        assert_eq!(saved(json!({"kind":kind,"name":" "})).await, all);
+    }
+    for args in [
+        json!({}),
+        json!({"kind":"snacks"}),
+        json!({"kind":"meals","limit":5}),
+    ] {
+        let reply = c.call("saved_foods", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn saved_meal_is_logged_with_one_confirmation_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let saved = c
+        .call("saved_foods", json!({"kind":"meals","name":"breakfast"}))
+        .await;
+    let saved = &saved["result"]["structuredContent"]["meals"];
+    assert_eq!(saved.as_array().unwrap().len(), 1, "{saved}");
+    let saved = saved[0]["items"].as_array().unwrap();
+    assert_eq!(saved.len(), 3);
+    let items: Vec<_> = saved
+        .iter()
+        .map(|item| {
+            assert_eq!(item["kind"], "product");
+            json!({"product_id":item["product_id"],"amount":item["amount"],"unit":item["unit"]})
+        })
+        .collect();
+
+    let today = c.call("day", json!({})).await;
+    let today = &today["result"]["structuredContent"]["date"];
+    let today: Date = today.as_str().unwrap().parse().unwrap();
+    let query = json!({"date":today.tomorrow().unwrap(),"include_entries":true});
+    let before = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(before["entries"], json!([]));
+
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":query["date"],"meal":"breakfast","items":items});
+    let prompt = c.call("log_meal", args).await;
+    let message = prompt["params"]["message"].as_str().unwrap();
+    for line in [
+        "60 g — Haferflocken",
+        "250 ml — Milk 1.5%",
+        "120 g — Banana",
+    ] {
+        assert!(message.contains(line), "{message}");
+    }
+    // `accept` answers one form. A second one would be returned instead of the receipt.
+    let result = accept(&mut c, prompt).await;
+    let status = &result["result"]["structuredContent"]["status"];
+    assert_eq!(status, "applied", "{result}");
+    let logged = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    let mut entries = logged["entries"].as_array().unwrap().clone();
+    for entry in &mut entries {
+        let meal = entry.as_object_mut().unwrap().remove("meal");
+        assert_eq!(meal, Some(json!("breakfast")));
+    }
+    assert_eq!(&entries, saved);
+
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let result = accept(&mut c, prompt).await;
+    let status = &result["result"]["structuredContent"]["status"];
+    assert_eq!(status, "undone", "{result}");
+    let after = c.call("day", query).await["result"]["structuredContent"].clone();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
 async fn demo_notices_a_product_already_in_the_meal() {
     let mut c = Client::start(true, false).await;
     for (meal, noticed) in [("breakfast", true), ("lunch", false)] {
@@ -255,7 +383,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             .await;
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if read_only { 4 } else { 6 });
+        assert_eq!(tools.len(), if read_only { 5 } else { 7 });
         assert!(list.to_string().len() < 20000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
@@ -640,7 +768,10 @@ async fn assert_starts_read_only(mut cmd: Command) {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["day", "find_food", "period", "recent_foods"]);
+    assert_eq!(
+        names,
+        ["day", "find_food", "period", "recent_foods", "saved_foods"]
+    );
     // Closes stdin, which ends the session.
     let output = timeout(Duration::from_secs(5), c.child.wait_with_output())
         .await

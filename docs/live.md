@@ -48,6 +48,11 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Compare the nutrients of a recipe, including their per-portion basis, with an independent source such as its label.
 - [x] Call `recent_foods` without a `meal` and with each of the four. Compare sampled product IDs, last amounts and dates with `day`. Check that recipes and quick entries are left out.
 - [ ] Confirm that the list behind `recent_foods` is newest first and honors the limit of 100. Compare `times_logged` with an independent count.
+- [ ] Call `saved_foods` with each `kind`. Confirm that all four list endpoints answer and that empty lists are complete. Compare names, items and quantities with the app.
+- [ ] Confirm that `amount` in saved meals and favorites is in the product's base unit, also for an item saved as a serving. Check that the nutrients of a quick item in a saved meal cover the whole item.
+- [ ] Confirm that `kind: recipes` lists only the user's own recipes and that `per_portion` matches the app.
+- [ ] Log the products of a saved meal and undo them. Check that the saved meal itself is unchanged.
+- [ ] Compare the `recipe_id` of a recipe in `day` with the one in `saved_foods`.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
 
 ### Writing
