@@ -174,7 +174,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{Day, Entry, Product, intake::Intakes};
+    use crate::{Day, Entry, Meal, Product, intake::Intakes, recent::RecentFoods};
 
     struct Fake {
         rows: Vec<DayTotals>,
@@ -211,6 +211,9 @@ mod tests {
             unreachable!()
         }
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+            unreachable!()
+        }
+        async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
             unreachable!()
         }
         async fn add(&self, _: &[Entry]) -> Result<(), DiaryError> {

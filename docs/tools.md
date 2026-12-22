@@ -7,6 +7,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `day` | Optional `date` and `include_entries` (default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). |
 | `period` | Required `start` and `end`, both inclusive | One entry per date plus a summary. At most 31 days, ending today or earlier. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
+| `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
 
@@ -44,6 +45,22 @@ Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
 `protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
 
 A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+
+## Recent foods
+
+`recent_foods` suggests foods you have actually logged, for example as ideas for dinner. It reads the last 100 diary entries only, so older foods never appear. Recipes, quick entries and unknown entry types count towards the 100 but are not returned.
+
+Each item in `products` has the fields of a `find_food` product and three more.
+
+| Field | Meaning |
+| --- | --- |
+| `last_amount` | Amount of the latest matching entry, in `unit`. |
+| `last_logged` | Date of that entry. |
+| `times_logged` | Number of matching entries among the last 100. |
+
+Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
+
+The first call costs one request plus one per product, at most 16. Product details then stay in memory until the server stops, so repeating the call costs one request. Only this tool uses them. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
 
 ## Example meal
 
