@@ -15,6 +15,7 @@ use butler_core::{Diary, DiaryError, Entry, Meal};
 use jiff::civil::Date;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// What is known about a request.
@@ -62,6 +63,16 @@ impl From<rusqlite::Error> for JournalError {
     fn from(_: rusqlite::Error) -> Self {
         Self::Storage
     }
+}
+
+/// Name of an account's journal file: the lowercase SHA-256 of its normalized username.
+/// Changing it would orphan existing journals, and with them retry protection and undo.
+pub fn file_name(username: &str) -> String {
+    let hash: String = Sha256::digest(username.trim().to_lowercase())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{hash}.sqlite3")
 }
 
 const SCHEMA_VERSION: i64 = 1;
