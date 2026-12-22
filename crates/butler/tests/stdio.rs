@@ -190,6 +190,22 @@ async fn breakfast_is_repeated_on_another_date_and_undone() {
 }
 
 #[tokio::test]
+async fn demo_notices_a_product_already_in_the_meal() {
+    let mut c = Client::start(true, false).await;
+    for (meal, noticed) in [("breakfast", true), ("lunch", false)] {
+        let args = json!({"request_id":uuid::Uuid::new_v4(),"meal":meal,"items":[
+            {"product_id":"00000000-0000-4000-8000-000000000004","amount":100,"unit":"ml"}]});
+        let prompt = c.call("log_meal", args).await;
+        let message = prompt["params"]["message"].as_str().unwrap();
+        let notice = "Already logged for this date and meal: 200 ml — Milk 1.5%";
+        assert_eq!(message.contains(notice), noticed, "{message}");
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+}
+
+#[tokio::test]
 async fn unsupported_client_and_read_only_mode_cannot_write() {
     for read_only in [true, false] {
         let mut c = Client::start(false, read_only).await;

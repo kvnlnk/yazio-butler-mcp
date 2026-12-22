@@ -59,6 +59,16 @@ Use the demo only with this example product ID. Generate a fresh request UUID fo
 }
 ```
 
+## Duplicate notice
+
+Before asking for confirmation, `log_meal` reads the product entries of the target date. If a product is already logged for the same date and meal, the form adds a line with its existing amounts.
+
+```text
+Already logged for this date and meal: 200 ml — Milk 1.5%
+```
+
+The notice never blocks the addition. It ignores recipes and quick entries, and it reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. Replays and undo have no notice.
+
 ## Receipts
 
 | Status | What to tell the user |
@@ -70,4 +80,4 @@ Use the demo only with this example product ID. Generate a fresh request UUID fo
 | `undone` | The operation has been removed on the original date. A replay will not restore it. |
 | `undo_unconfirmed` | Removal could not be verified. Check for moved entries or delayed updates. |
 
-The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal. A replay checks a historical operation, so use `day` for current totals. If the original product becomes unavailable, undo or replay may fail. Check the app manually in that case.
+The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal, so check the [duplicate notice](#duplicate-notice) before confirming. A replay checks a historical operation, so use `day` for current totals. If the original product becomes unavailable, undo or replay may fail. Check the app manually in that case.
