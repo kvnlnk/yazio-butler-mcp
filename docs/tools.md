@@ -5,9 +5,26 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `day` | Optional `date` | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. |
+| `period` | Required `start` and `end`, both inclusive | One entry per date plus a summary. At most 31 days, ending today or earlier. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
+
+## Period review
+
+Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
+
+| Status | Meaning |
+| --- | --- |
+| `logged` | A past date with a record, even if its values are zero. The day can still be incomplete. |
+| `missing` | A past date without a record. `consumed` is null. |
+| `in_progress` | Today in `BUTLER_TIMEZONE`. `consumed` is null until there is a record. |
+
+`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`.
+
+`protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
+
+A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO. The live endpoint behind this tool is [not verified yet](live.md#checklist).
 
 ## Example meal
 

@@ -54,11 +54,12 @@ Restart Hermes and try the conversation above.
 
 The demo resets whenever the server restarts.
 
-## Four tools
+## Five tools
 
 | Tool | What it does |
 | --- | --- |
 | `day` | Returns daily totals, goals, remaining calories and macros, plus water when available. |
+| `period` | Reviews up to 31 days with a status per day and averages over the logged days. |
 | `find_food` | Finds up to five products with brand, ID and nutrients per 100 g or 100 ml. |
 | `log_meal` | Resolves up to twelve items and asks for one confirmation before submitting the meal. |
 | `undo` | Targets a previous operation by request ID and requires a fresh confirmation. |

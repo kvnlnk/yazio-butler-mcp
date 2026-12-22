@@ -1,5 +1,5 @@
 //! YAZIO's JSON shapes and their validated conversion to diary types.
-use butler_core::{Day, DiaryError, Entry, Meal, Nutrition, Unit};
+use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -101,6 +101,36 @@ impl DailySummary {
             consumed,
             goal: self.goals.map(|goals| goals.totals()).transpose()?,
             water_ml: self.water_intake.map(whole_millilitres).transpose()?,
+        })
+    }
+}
+
+/// One date's totals in a range. Unlike elsewhere, the nutrient names have no prefix.
+#[derive(Deserialize)]
+pub struct DailyNutrients {
+    date: String,
+    energy: f64,
+    carb: f64,
+    protein: f64,
+    fat: f64,
+    energy_goal: Option<f64>,
+}
+
+impl DailyNutrients {
+    /// Checks the date format only. The period review validates dates and values together.
+    pub fn into_totals(self) -> Result<DayTotals, DiaryError> {
+        let date: Date = self.date.parse().map_err(|_| DiaryError::InvalidResponse)?;
+        // The parser also accepts a time, which could belong to another local date.
+        check(date.to_string() == self.date)?;
+        Ok(DayTotals {
+            date,
+            consumed: Nutrition {
+                kcal: self.energy,
+                protein_g: self.protein,
+                carbs_g: self.carb,
+                fat_g: self.fat,
+            },
+            kcal_goal: self.energy_goal,
         })
     }
 }

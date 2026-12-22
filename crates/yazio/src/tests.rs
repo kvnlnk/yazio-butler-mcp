@@ -1,6 +1,7 @@
 //! Exercises the adapter against a local mock server; nothing here reaches YAZIO.
 use std::time::Duration;
 
+use butler_core::period::{DayStatus, PeriodError, review};
 use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::Date;
 use serde_json::{Value, json};
@@ -418,6 +419,118 @@ async fn day_allows_missing_goals_and_water_but_not_bad_numbers() {
             yazio.day(date()).await,
             Err(DiaryError::InvalidResponse),
             "{pointer}"
+        );
+    }
+}
+
+fn daily_row(date: &str) -> Value {
+    json!({
+        "date": date, "energy": 1800.0, "carb": 200.0, "protein": 130.0, "fat": 50.0,
+        "energy_goal": 2100.0,
+    })
+}
+
+#[tokio::test]
+async fn period_review_sends_two_data_requests() {
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("GET"))
+        .and(path("/v15/user/consumed-items/nutrients-daily"))
+        .and(query_param("start", "2026-12-15"))
+        .and(query_param("end", "2026-12-17"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([daily_row("2026-12-15"), daily_row("2026-12-17"),])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v15/user/widgets/daily-summary"))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(summary()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let start = Date::new(2026, 12, 15).unwrap();
+    let period = review(&yazio, start, date(), date()).await.unwrap();
+    let statuses: Vec<_> = period.days.iter().map(|day| day.status).collect();
+    assert_eq!(
+        statuses,
+        [DayStatus::Logged, DayStatus::Missing, DayStatus::InProgress]
+    );
+    assert_eq!(
+        period.days[0].consumed,
+        Some(Nutrition {
+            kcal: 1800.0,
+            protein_g: 130.0,
+            carbs_g: 200.0,
+            fat_g: 50.0
+        })
+    );
+    assert_eq!(period.days[0].kcal_goal, Some(2100.0));
+    assert_eq!(period.protein_goal_g, Some(120.0));
+    assert_eq!(period.summary.protein_goal_days, Some(1));
+
+    let requests = server.received_requests().await.unwrap();
+    let data = requests
+        .iter()
+        .filter(|request| request.url.path() != "/v15/oauth/token");
+    assert_eq!(data.count(), 2);
+}
+
+#[tokio::test]
+async fn invalid_periods_never_reach_the_network() {
+    let server = MockServer::start().await;
+    let yazio = client(&server);
+    let today = date();
+    let day = |month, day| Date::new(2026, month, day).unwrap();
+    for (start, end, error) in [
+        (today, day(12, 16), PeriodError::Reversed),
+        (today, day(12, 18), PeriodError::FutureEnd),
+        (day(11, 16), today, PeriodError::TooLong),
+        (
+            Date::MIN,
+            Date::MIN,
+            PeriodError::Diary(DiaryError::Rejected),
+        ),
+    ] {
+        assert_eq!(review(&yazio, start, end, today).await, Err(error));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn period_rejects_malformed_rows() {
+    let row = |field: &str, value: Value| {
+        let mut row = daily_row("2026-12-16");
+        row[field] = value;
+        json!([row])
+    };
+    for body in [
+        json!([daily_row("2026-12-16"), daily_row("2026-12-16")]),
+        json!([daily_row("2026-12-14")]),
+        json!([daily_row("2026-12-18")]),
+        row("date", json!("2026-12-16 00:00:00")),
+        row("date", json!("yesterday")),
+        row("energy", json!(-1)),
+        row("protein", json!("many")),
+        row("fat", Value::Null),
+        row("energy_goal", json!(-1)),
+        json!({}),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_get(
+            &server,
+            "/user/consumed-items/nutrients-daily",
+            body.clone(),
+        )
+        .await;
+        let start = Date::new(2026, 12, 15).unwrap();
+        assert_eq!(
+            review(&yazio, start, date(), date()).await,
+            Err(PeriodError::Diary(DiaryError::InvalidResponse)),
+            "{body}"
         );
     }
 }

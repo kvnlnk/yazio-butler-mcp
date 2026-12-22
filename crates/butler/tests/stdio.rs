@@ -1,4 +1,5 @@
 //! Exercise the real executable, including the server-to-client confirmation.
+use jiff::{ToSpan, civil::Date};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -115,7 +116,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             .await;
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if read_only { 2 } else { 4 });
+        assert_eq!(tools.len(), if read_only { 3 } else { 5 });
         assert!(list.to_string().len() < 12000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
@@ -128,6 +129,93 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             "{reply}"
         );
         assert_eq!(c.total().await, before);
+    }
+}
+
+/// Starts a read-only demo in `zone` and returns its local date.
+async fn demo_in(zone: &str) -> (Client, Date) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yazio-butler"));
+    cmd.env_clear()
+        .env("BUTLER_TIMEZONE", zone)
+        .args(["serve", "--demo", "--read-only"]);
+    let mut c = Client::connect(cmd, false).await;
+    let day = c.call("day", json!({})).await;
+    let today = &day["result"]["structuredContent"]["date"];
+    let today = today.as_str().unwrap().parse().unwrap();
+    (c, today)
+}
+
+#[tokio::test]
+async fn period_reviews_a_demo_week_read_only() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "period").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let required = tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(required.contains(&json!("start")) && required.contains(&json!("end")));
+    let goal = tool["outputSchema"]["properties"]["protein_goal_g"]["description"].as_str();
+    assert!(goal.unwrap().contains("not historical"), "{tool}");
+
+    let start = today.checked_sub(6.days()).unwrap();
+    let reply = c.call("period", json!({"start":start,"end":today})).await;
+    let review = &reply["result"]["structuredContent"];
+    let statuses: Vec<_> = review["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|day| day["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "missing",
+            "missing",
+            "logged",
+            "missing",
+            "logged",
+            "logged",
+            "in_progress"
+        ],
+        "{reply}"
+    );
+    assert_eq!(review["days"][0]["consumed"], Value::Null);
+    assert_eq!(review["days"][6]["consumed"]["kcal"], 369.0);
+    assert_eq!(review["protein_goal_g"], 125.0);
+    assert_eq!(review["summary"]["logged_days"], 3);
+    assert_eq!(review["summary"]["protein_goal_days"], 1);
+    assert!(review["summary"]["average"]["kcal"].is_f64());
+}
+
+#[tokio::test]
+async fn period_uses_the_configured_timezone_and_rejects_invalid_ranges() {
+    // These zones are 25 hours apart, so their local dates always differ.
+    let (mut east, later) = demo_in("Pacific/Kiritimati").await;
+    let (mut west, earlier) = demo_in("Pacific/Pago_Pago").await;
+    assert!(later > earlier);
+
+    let range = json!({"start":later,"end":later});
+    let reply = east.call("period", range.clone()).await;
+    let days = &reply["result"]["structuredContent"]["days"];
+    assert_eq!(days[0]["status"], "in_progress", "{reply}");
+    let reply = west.call("period", range).await;
+    let error = &reply["result"]["structuredContent"];
+    assert_eq!(error["code"], "INVALID_PERIOD", "{reply}");
+
+    let ago = |days: i64| earlier.checked_sub(days.days()).unwrap();
+    for (start, end) in [(earlier, ago(1)), (ago(31), earlier)] {
+        let reply = west.call("period", json!({"start":start,"end":end})).await;
+        let error = &reply["result"]["structuredContent"];
+        assert_eq!(error["code"], "INVALID_PERIOD", "{reply}");
+    }
+    for args in [json!({}), json!({"start":earlier}), json!({"end":earlier})] {
+        let reply = west.call("period", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
     }
 }
 
@@ -224,7 +312,7 @@ async fn assert_starts_read_only(mut cmd: Command) {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["day", "find_food"]);
+    assert_eq!(names, ["day", "find_food", "period"]);
     // Closes stdin, which ends the session.
     let output = timeout(Duration::from_secs(5), c.child.wait_with_output())
         .await

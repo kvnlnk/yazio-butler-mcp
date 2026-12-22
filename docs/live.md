@@ -18,6 +18,9 @@ A checked item has passed on that one account. Items that were only partly cover
 
 - [x] Set only the account email and password. Confirm that login works with the bundled client values.
 - [ ] Start read-only. Compare the selected local day, calories, macros, water units and activity-adjusted goals with the app.
+- [ ] Call `period` for a past week and compare each day's calories and macros with the app. Its endpoint is known only from the public yazio-mcp client and has never been called live.
+- [ ] Confirm that `period` includes both the `start` and `end` dates. Check whether days without entries are absent or returned as zeros, since zeros count as `logged`.
+- [ ] Find out what `energy_goal` means in the `period` response. Compare `kcal_goal` with the app's base goal and its activity-adjusted goal.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
 - [ ] Try the offline [Hermes walkthrough](hermes.md) on your client. Verify that every amount, product, date, meal and action is visible before a decision.
 - [ ] On a test diary, enable writes and decline an addition. Check that the app did not change.
