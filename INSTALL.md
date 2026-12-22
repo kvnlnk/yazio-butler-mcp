@@ -9,7 +9,7 @@ This guide is for people and for local assistants asked to "install this reposit
 - Keep existing files, servers and modes. If something under the same name differs, stop and ask.
 - Ask before the first live request. Never answer Butler's forms, set up automatic approval or make a real test entry.
 
-Run the blocks in Bash. Each one is self-contained and stops at the first error. Steps 2 to 4 start in the root of the checkout.
+Run the blocks in Bash. Each one is self-contained and stops at the first error. If a block fails, do not continue with the next one. Blocks that use the source expect it in `~/.local/src/yazio-butler-mcp`. If your checkout is elsewhere, change their `cd` line.
 
 ## 1. Check the tools
 
@@ -33,18 +33,33 @@ The build needs network access for the Rust toolchain, the crates and one file o
 
 ## 2. Get the source and build
 
-Use your existing checkout as it is, including local edits. Otherwise clone to a permanent place. The command refuses to touch a directory that already has content.
-
-```bash
-git clone https://github.com/kvnlnk/yazio-butler-mcp.git "$HOME/.local/src/yazio-butler-mcp"
-cd "$HOME/.local/src/yazio-butler-mcp"
-```
-
-Build the live-capable binary. It also contains the demo.
+Building runs code from the checkout, so only use one you trust. Keep an existing trusted checkout as it is, including local edits. Otherwise clone to a permanent place.
 
 ```bash
 (
   set -eu
+  src="$HOME/.local/src/yazio-butler-mcp"
+  if [ -e "$src" ] || [ -L "$src" ]; then
+    echo "$src already exists. Use it only if you trust it" >&2
+    exit 1
+  fi
+  git clone https://github.com/kvnlnk/yazio-butler-mcp.git "$src"
+)
+```
+
+Build the live-capable binary. It also contains the demo. The block stops in any directory that is not the root of a clone of this repository. For a fork you trust, add its URL to the list.
+
+```bash
+(
+  set -eu
+  cd "$HOME/.local/src/yazio-butler-mcp"
+  [ -e .git ] || { echo "Not the root of a checkout" >&2; exit 1; }
+  case "$(git remote get-url origin)" in
+    https://github.com/kvnlnk/yazio-butler-mcp | \
+    https://github.com/kvnlnk/yazio-butler-mcp.git | \
+    git@github.com:kvnlnk/yazio-butler-mcp.git) ;;
+    *) echo "Unexpected origin, nothing built" >&2; exit 1 ;;
+  esac
   unset CARGO_BUILD_TARGET
   pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
   case "$(rustc --version)" in
@@ -58,64 +73,151 @@ Build the live-capable binary. It also contains the demo.
 
 The last command prints a breakfast of 369 kcal and a snack preview. It needs no account or network. The script embeds [pinned, hash-checked public client values](SECURITY.md). The separate target directory keeps an ordinary `cargo build` from replacing this binary.
 
-If the build fails, stop here. Nothing has been installed yet. See [Troubleshooting](#troubleshooting).
+If the build fails, stop here. This step does not install or replace anything. See [Troubleshooting](#troubleshooting).
 
 ## 3. Install the binary
+
+This block installs the binary and later updates it. It keeps a copy of every version it installs in `~/.local/share/yazio-butler/installed`, named by checksum. An existing file is only replaced if it matches such a copy.
 
 ```bash
 (
   set -eu
+  cd "$HOME/.local/src/yazio-butler-mcp"
   new=target/live-install/release/yazio-butler
   dest="$HOME/.local/bin/yazio-butler"
+  store="$HOME/.local/share/yazio-butler/installed"
+  sum() { sha256sum <"$1" | cut -d ' ' -f 1; }
+
   "$new" demo >/dev/null
   if cmp -s -- "$new" "$dest"; then
     echo "Already installed: $dest"
     exit 0
   fi
+  previous=
   if [ -e "$dest" ] || [ -L "$dest" ]; then
-    echo "A different $dest exists. See Update in INSTALL.md" >&2
-    exit 1
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then previous="$store/yazio-butler-$(sum "$dest")"; fi
+    if [ -z "$previous" ] || ! cmp -s -- "$dest" "$previous"; then
+      echo "Kept $dest, which this guide did not install" >&2
+      exit 1
+    fi
   fi
-  mkdir -p -- "$HOME/.local/bin"
-  install -m 755 -- "$new" "$dest"
+
+  mkdir -p -- "$HOME/.local/bin" "$store"
+  copy="$store/yazio-butler-$(sum "$new")"
+  cmp -s -- "$new" "$copy" || install -m 755 -- "$new" "$copy"
+  temp=$(mktemp "$dest.XXXXXX")
+  trap 'rm -f -- "$temp"' EXIT
+  cp -- "$new" "$temp"
+  chmod 755 -- "$temp"
+  mv -fT -- "$temp" "$dest"
   "$dest" demo
   echo "Installed: $dest"
+  [ -z "$previous" ] || echo "Previous version: $previous"
 )
 ```
 
-Note the absolute path in the last line. Clients need it in full, so `~/.local/bin` does not have to be on your `PATH`.
+If the block keeps a file it does not know, ask the owner what it is. Move it away only with their consent. Clients need the full installed path, so `~/.local/bin` does not have to be on your `PATH`.
 
 ## 4. Register the demo
 
 Choose the client you are using right now. If that is unclear, ask. You need exactly one server named `yazio`.
 
-| Existing `yazio` entry | What to do |
-| --- | --- |
-| None | Add the demo as shown below. |
-| Same command and arguments | Keep it. |
-| Live (`--read-only`, `--allow-writes` or neither) | Keep its mode and credentials. Do not replace it with the demo. |
-| Anything else | Ask before changing it. |
+### Check for an existing entry
 
-### Claude Code
+Do not use `claude mcp get` or `claude mcp list` for this. They can start servers that are already registered, including unknown ones.
 
-Choose the scope first. `local` applies to you in one project directory, `user` to you in every directory. For `local`, use the project where you want Butler, not the checkout of this repository.
-
-Check for an existing entry. The filter hides environment values and unknown arguments.
+This check only reads the configuration of Claude Code or Hermes. It starts nothing and prints its own labels, never names, commands, arguments or other values from the file. Set `client` to `claude` or `hermes`. The project directory only matters for Claude Code. Use the project where you want Butler, not the checkout of this repository.
 
 ```bash
 (
-  cd "/path/to/your/project" || exit 1
-  if claude mcp get yazio >/dev/null 2>&1; then
-    claude mcp get yazio 2>/dev/null |
-      grep -E '^ *(Scope|Command):|^ *Args: serve( --(demo|read-only|allow-writes))*$' ||
-      echo "Found yazio, but its details need a private look"
-  else
-    echo "No yazio entry found from this directory"
-  fi
+  client=claude
+  project="/path/to/your/project"
+  python3 -I - "$client" "$project" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+
+home = Path.home()
+ours = [str(home / ".local/bin" / name) for name in ("yazio-butler", "yazio-butler-live")]
+modes = {
+    ("serve", "--demo"): "demo",
+    ("serve", "--demo", "--read-only"): "demo read-only",
+    ("serve",): "live read-only",
+    ("serve", "--read-only"): "live read-only",
+    ("serve", "--allow-writes"): "live with writes",
+}
+found = []
+
+
+def check(scope, servers):
+    named = 0
+    for name, entry in (servers or {}).items():
+        command = entry.get("command")
+        if name != "yazio" and command not in ours:
+            continue
+        named += name == "yazio"
+        title = "yazio" if name == "yazio" else "Butler under another name"
+        origin = "this installation" if command in ours else "other command"
+        args = entry.get("args")
+        mode = modes.get(tuple(args)) if isinstance(args, list) else None
+        found.append(f"{title}: {scope}, {origin}, {mode or 'unknown mode'}")
+    return named
+
+
+def claude(project):
+    if "CLAUDE_CONFIG_DIR" in os.environ:
+        raise ValueError
+    project = Path(project).resolve(strict=True)
+    state = home / ".claude.json"
+    if os.path.lexists(state):
+        data = json.loads(state.read_text())
+        check("user scope", data.get("mcpServers"))
+        for path, settings in (data.get("projects") or {}).items():
+            here = Path(path).resolve() == project
+            place = "this project" if here else "another directory"
+            check(f"local scope in {place}", settings.get("mcpServers"))
+    for folder in (project, *project.parents):
+        shared = folder / ".mcp.json"
+        if os.path.lexists(shared):
+            check("project scope", json.loads(shared.read_text()).get("mcpServers"))
+
+
+def hermes():
+    config = home / ".hermes/config.yaml"
+    if not os.path.lexists(config):
+        sys.exit("No ~/.hermes/config.yaml. Find out where Hermes keeps its configuration")
+    import yaml
+
+    text = config.read_text()
+    named = check("Hermes", (yaml.safe_load(text) or {}).get("mcp_servers"))
+    # YAML hides repeated keys, so compare with the text.
+    sections = re.findall(r"""\bmcp_servers["']?\s*:""", text)
+    entries = re.findall(r"""\byazio["']?\s*:""", text)
+    if len(sections) > 1 or len(entries) != named:
+        raise ValueError
+
+
+try:
+    {"claude": lambda: claude(sys.argv[2]), "hermes": hermes}[sys.argv[1]]()
+except Exception:
+    sys.exit("Unclear. Stop and have the owner inspect the configuration privately")
+print("\n".join(found) or "No Butler entry found")
+PY
 )
 ```
 
-If no `Args` line appears for an existing entry, treat it as "anything else". If there is no entry, add the demo. Replace `local` with `user` if you chose that scope.
+If the result is "Unclear", change nothing. For Hermes this also happens if Python has no `yaml` module or a comment mentions `yazio:`. The owner then opens the file privately and tells the assistant only which row below applies. Do the same for other clients, a custom configuration directory, and servers that come from plugins or an administrator, which this check does not see.
+
+| Existing entry | What to do |
+| --- | --- |
+| None | Add the demo as shown below. |
+| One `yazio` for this installation, demo or demo read-only | Keep it. |
+| One `yazio`, live read-only or live with writes | Keep its command, mode and credentials. Never replace it with the demo. |
+| Only `local scope in another directory` | Ask whether that directory belongs to the same repository, such as its root or a worktree. If not, leave it and treat this as "None". |
+| Several entries, another name, other command or unknown mode | Ask before changing anything. |
+
+### Claude Code
+
+Choose the scope. `local` applies to you in one project directory, `user` to you in every directory. Add the demo only if the check found no entry. Replace `local` with `user` if you chose that scope.
 
 ```bash
 (
@@ -129,33 +231,22 @@ The [Claude Code guide](docs/claude-code.md) covers modes, forms and unattended 
 
 ### Hermes
 
-Check `~/.hermes/config.yaml` without printing secrets.
+Continue only if the check found no entry. If `~/.hermes/config.yaml` does not exist, first confirm that Hermes really uses that path. Then create it with mode 600 and only the block below.
+
+Back up an existing file before editing it. The backup gets a new name and mode 600. It may contain secrets, so keep it private.
 
 ```bash
-awk '
-  /^[ \t]*(#|$)/ { next }
-  { match($0, /^ */); indent = RLENGTH }
-  indent == 0 { servers = /^mcp_servers:/; inside = 0; if (servers) print "mcp_servers: found"; next }
-  inside && indent <= level { inside = 0 }
-  servers && /^ +yazio:/ { inside = 1; level = indent; print "yazio: found"; next }
-  inside && /^ +command:/ { print }
-  inside && /^ +(args:|- )/ {
-    if ($0 ~ /^ +(args:)?[][", -]*((serve|--demo|--read-only|--allow-writes)[]", ]*)*$/) print
-    else print "    (arguments need a private look)"
-  }
-  inside && /^ +env:/ { print "    env: (hidden)" }
-' "$HOME/.hermes/config.yaml"
+(
+  set -eu
+  config="$HOME/.hermes/config.yaml"
+  [ -f "$config" ] || { echo "No $config" >&2; exit 1; }
+  backup=$(mktemp "$config.bak.XXXXXX")
+  cat -- "$config" >"$backup"
+  echo "Backup: $backup"
+)
 ```
 
-This recognizes the usual block style only. If the file is written differently, look at it privately.
-
-Back up the file before editing. The copy keeps its permissions and may contain secrets, so keep it private.
-
-```bash
-cp -p -- "$HOME/.hermes/config.yaml" "$HOME/.hermes/config.yaml.$(date +%Y%m%d%H%M%S).bak"
-```
-
-Add only the `yazio` block below to the existing `mcp_servers` section, matching its indentation. Add the `mcp_servers:` line only if the file has none, because a second one can hide your other servers. Write the real absolute path. `~` and `$HOME` may not be expanded here.
+Add only the `yazio` block to the existing `mcp_servers` section, matching its indentation. Add the `mcp_servers:` line only if the file has none, because a second one can hide your other servers. An assistant should insert the block without displaying the file, or leave the edit to you. Write the real absolute path. `~` and `$HOME` may not be expanded here. Afterwards, run the check again. It must report exactly one entry in demo mode.
 
 ```yaml
 mcp_servers:
@@ -189,11 +280,12 @@ Changes to the diary also need a client that supports MCP form elicitation over 
 
 ### Optional skill
 
-The [skill](skills/yazio-butler/SKILL.md) gives the assistant tool-use guidance. Run this from the checkout. For Hermes, set `skills="$HOME/.hermes/skills"`. For other clients, check whether they support skills and where they belong.
+The [skill](skills/yazio-butler/SKILL.md) gives the assistant tool-use guidance. For Hermes, set `skills="$HOME/.hermes/skills"`. For other clients, check whether they support skills and where they belong.
 
 ```bash
 (
   set -eu
+  cd "$HOME/.local/src/yazio-butler-mcp"
   skills="$HOME/.claude/skills"
   source=skills/yazio-butler/SKILL.md
   dest="$skills/yazio-butler/SKILL.md"
@@ -212,10 +304,22 @@ The [skill](skills/yazio-butler/SKILL.md) gives the assistant tool-use guidance.
 
 A registration alone proves nothing. Restart the client or start a new session, because a running one may not see the new server. In Claude Code, start `claude` in the chosen directory and enter `/mcp`.
 
-1. Check that `yazio` is connected with six tools: `day`, `period`, `find_food`, `recent_foods`, `log_meal` and `undo`.
-2. Ask "How much have I logged today?" The assistant must call `day` and report 369 kcal.
+First check that `yazio` is connected and lists the right tools for its mode. Listing tools does not log in to YAZIO.
 
-You can also try a snack and its undo in the demo, answering both forms yourself. The [Claude Code](docs/claude-code.md#start-with-a-synthetic-diary) and [Hermes](docs/hermes.md#start-with-a-synthetic-diary) guides describe this. The demo resets on every start.
+| Mode | Arguments | Tools | Next check |
+| --- | --- | --- | --- |
+| Demo | `serve --demo` | All six | Demo question |
+| Demo, read-only | `serve --demo --read-only` | Four read tools | Demo question |
+| Live, read-only | `serve --read-only` or `serve` | Four read tools | Live read, only with permission |
+| Live, writes | `serve --allow-writes` | All six | Live read, only with permission |
+
+The four read tools are `day`, `period`, `find_food` and `recent_foods`. The other two are `log_meal` and `undo`.
+
+**Demo question.** Ask "How much have I logged today?" The assistant must call `day` and report 369 kcal. This value only applies to a freshly started demo.
+
+**Live read.** Any tool call can contact YAZIO, so an assistant must stop here and ask first, also after an update. With permission, call `day` once and compare the totals with the YAZIO app. Never test a live write.
+
+In the writable demo you can also try a snack and its undo, answering both forms yourself. The [Claude Code](docs/claude-code.md#start-with-a-synthetic-diary) and [Hermes](docs/hermes.md#start-with-a-synthetic-diary) guides describe this. The demo resets on every start.
 
 You can stop here. The rest needs a YAZIO account.
 
@@ -287,7 +391,9 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
   echo "Kept a different $dest. Compare it first" >&2
   exit 1
 fi
-mkdir -p -- "$HOME/.local/bin"
+store="$HOME/.local/share/yazio-butler/installed"
+mkdir -p -- "$HOME/.local/bin" "$store"
+install -m 700 -- "$new" "$store/yazio-butler-live-$(sha256sum <"$new" | cut -d ' ' -f 1)"
 install -m 700 -- "$new" "$dest"
 echo "Installed: $dest"
 SETUP
@@ -303,14 +409,15 @@ Test it without contacting YAZIO.
 
 ### Switch to live, read-only
 
-Replace the demo entry. Do not add a second one.
+Run the [check from step 4](#check-for-an-existing-entry) again. Continue only if it reports a single `yazio` entry for this installation in a demo mode, apart from entries in unrelated directories. Replace that entry. Do not add a second one.
 
-**Claude Code.** Use the directory and scope from step 4.
+**Claude Code.** Use the directory and the scope that the check reported. Ask before changing an entry in project scope, because it is shared with others.
 
 ```bash
 (
   set -eu
   cd "/path/to/your/project"
+  [ -x "$HOME/.local/bin/yazio-butler-live" ] || { echo "Launcher missing" >&2; exit 1; }
   claude mcp remove --scope local yazio
   claude mcp add --scope local yazio -- "$HOME/.local/bin/yazio-butler-live" serve --read-only
 )
@@ -325,7 +432,7 @@ Replace the demo entry. Do not add a second one.
 
 **Other clients.** Set the same command and arguments. The client must pass `HOME` to the server.
 
-Restart the client and check that exactly four tools are listed: `day`, `period`, `find_food` and `recent_foods`. Listing tools does not log in. The first question about your diary does, so an assistant must ask before calling a tool. Then compare a day's totals with the YAZIO app.
+Restart the client and follow [step 5](#5-verify-the-connection) for live, read-only mode.
 
 ### Enable writes only if you want them
 
@@ -353,8 +460,8 @@ Report each line as **passed**, **not checked** or **failed**. Do not count a re
 - [ ] Binary installed at its absolute path
 - [ ] Client, scope and mode of the single `yazio` entry
 - [ ] Other servers and settings unchanged
-- [ ] After a restart, the client lists six tools (demo or writes) or four (read-only)
-- [ ] Demo: `day` returned 369 kcal through the client
+- [ ] After a restart, the client lists the tools for its mode: four if read-only, otherwise six
+- [ ] Demo only: `day` returned 369 kcal through the client
 - [ ] Skill installed, kept or skipped
 - [ ] Live: launcher loaded its settings
 - [ ] Live: a read matched the app, with your permission
@@ -364,50 +471,56 @@ An assistant usually cannot restart its own session. It should then report the c
 
 ## Update
 
-Your registration, mode, credentials and journal stay as they are. Update the source from the root of the checkout. This stops if you have local edits or are on another branch. In that case, decide yourself how to proceed.
+Your registration, mode, credentials and journal stay as they are. Update the source first. This stops if you have local edits or are on another branch. In that case, decide yourself how to proceed.
 
 ```bash
 (
   set -eu
+  cd "$HOME/.local/src/yazio-butler-mcp"
+  [ -e .git ] || { echo "Not the root of a checkout" >&2; exit 1; }
   [ -z "$(git status --porcelain)" ] || { echo "Local edits found, nothing updated" >&2; exit 1; }
   [ "$(git branch --show-current)" = main ] || { echo "Not on main, nothing updated" >&2; exit 1; }
   git pull --ff-only
 )
 ```
 
-Repeat the build from [step 2](#2-get-the-source-and-build). If it succeeds, replace the binary. The previous version is kept next to it.
+Repeat the build block from [step 2](#2-get-the-source-and-build). If it succeeds, run the [step 3](#3-install-the-binary) block again. It replaces only a binary that it installed itself and prints the path of the previous version.
 
-```bash
-(
-  set -eu
-  new=target/live-install/release/yazio-butler
-  dest="$HOME/.local/bin/yazio-butler"
-  if [ ! -f "$dest" ] || [ -L "$dest" ]; then
-    echo "$dest is missing or a link, nothing updated" >&2
-    exit 1
-  fi
-  "$new" demo >/dev/null
-  if cmp -s -- "$new" "$dest"; then echo "Already up to date"; exit 0; fi
-  cp -p -- "$dest" "$dest.previous"
-  install -m 755 -- "$new" "$dest.new"
-  mv -f -- "$dest.new" "$dest"
-  "$dest" demo
-)
-```
+Restart the client and repeat [step 5](#5-verify-the-connection) for your current mode. In a live mode, an assistant needs your permission again before it calls a tool.
 
-Restart the client and repeat [step 5](#5-verify-the-connection) for your mode. To go back, run `mv -- "$HOME/.local/bin/yazio-butler.previous" "$HOME/.local/bin/yazio-butler"` and restart again. The skill is not updated automatically. Compare your copy with the new version first.
+To go back, run the step 3 block with `new=` set to the printed path of the previous version, then restart. All installed versions stay in `~/.local/share/yazio-butler/installed`, so this also works after several updates.
+
+The skill is not updated automatically. Compare your copy with the new version first.
 
 ## Remove
 
-1. Remove only the `yazio` entry. In Claude Code, run `claude mcp remove --scope local yazio` in the directory from step 4, or use `--scope user`. In Hermes, delete only the `yazio` block.
-2. Close all sessions that use Butler.
-3. Delete the installed programs.
+1. Run the [check from step 4](#check-for-an-existing-entry) and remove only a `yazio` entry for this installation. In Claude Code, run `claude mcp remove --scope local yazio` in the directory from step 4, or use `--scope user`. In Hermes, delete only the `yazio` block. If the result is unclear, stop.
+2. Make sure that no other client or directory still uses Butler, then close all sessions that do.
+3. Delete the installed programs. This removes only files that match a copy kept by this guide, then the copies themselves. Changed or unrelated files stay.
 
    ```bash
-   rm -f -- "$HOME/.local/bin/yazio-butler" "$HOME/.local/bin/yazio-butler.previous" "$HOME/.local/bin/yazio-butler-live"
+   (
+     set -eu
+     store="$HOME/.local/share/yazio-butler/installed"
+     sum() { sha256sum <"$1" | cut -d ' ' -f 1; }
+     for name in yazio-butler yazio-butler-live; do
+       file="$HOME/.local/bin/$name"
+       if [ -f "$file" ] && [ ! -L "$file" ] && cmp -s -- "$file" "$store/$name-$(sum "$file")"; then
+         rm -- "$file"
+         echo "Removed $file"
+       elif [ -e "$file" ] || [ -L "$file" ]; then
+         echo "Kept $file, which is changed or unrelated"
+       fi
+     done
+     for copy in "$store"/yazio-butler-*; do
+       if [ -f "$copy" ] && [ ! -L "$copy" ] && [ "${copy##*-}" = "$(sum "$copy")" ]; then
+         rm -- "$copy"
+       fi
+     done
+   )
    ```
 
-4. Delete the skill's `SKILL.md` if you installed it and have not edited it.
+4. Delete the skill's `SKILL.md` only if step 4 installed it and it still matches the version in the checkout.
 
 This keeps your credentials, configuration backups, checkout and write journal. Delete `~/.config/yazio-butler/.env` yourself if you no longer need it. Without the journal you lose undo and duplicate protection for past entries, so read [storage and deletion](SECURITY.md) before removing it. None of this changes your YAZIO diary.
 
@@ -419,12 +532,14 @@ This keeps your credentials, configuration backups, checkout and write journal. 
 | A C or CMake error | Install your distribution's C build tools and CMake, then build again. |
 | Download error or `Unexpected yazio-mcp source checksum` | Check your network access to GitHub. Never bypass the checksum. Report it if it persists. |
 | Built binary not found | Your Cargo configuration may set a `build.target`. Look for the binary in `target/live-install/<target>/release/` and use that path in steps 2 and 3. |
+| `Unexpected origin` | The directory is not a clone of this repository. Use the right `cd` line, or add the URL of a fork you trust. |
+| `Kept ... which this guide did not install` | The file is unrelated, changed or was installed another way. Ask its owner before moving it. |
 | `No bundled OAuth client` | An ordinary build is installed. Repeat step 2, then follow [Update](#update). |
 | `Set YAZIO_USERNAME` or `Set YAZIO_PASSWORD` | The value is missing or blank, or the client starts `yazio-butler` instead of the launcher. |
 | `Set both YAZIO_CLIENT_ID and YAZIO_CLIENT_SECRET` | Unset both, or set both for [your own OAuth client](docs/hermes.md#connect-a-real-account). |
 | `Need your own ... (mode 700) and ... (mode 600)` | Check that the credentials exist and belong to you. Then set the modes with `chmod`. |
 | Not connected, or an old tool list | Check the absolute path, scope and directory, then restart the client. |
-| `log_meal` and `undo` are missing | The server is read-only, which is the intended live default. |
+| `log_meal` and `undo` are missing | The server is read-only, in the demo or live. This is the intended live default. |
 | `DIARY_ERROR` with `authentication failed` | Check the credentials privately, then restart the client. |
 
 For other codes and uncertain writes, see [Errors](docs/tools.md#errors) and [Receipts](docs/tools.md#receipts). Claude Code has its own [troubleshooting table](docs/claude-code.md#troubleshooting).
