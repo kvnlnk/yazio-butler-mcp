@@ -11,7 +11,7 @@ mod wire;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use butler_core::{Day, Diary, DiaryError, Entry, Product};
+use butler_core::{Day, DayTotals, Diary, DiaryError, Entry, Product};
 use jiff::civil::Date;
 use reqwest::Method;
 use uuid::Uuid;
@@ -20,6 +20,7 @@ use http::{Credentials, Http};
 
 const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
+const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
 
 /// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
 /// YAZIO may refuse searches without it.
@@ -95,6 +96,13 @@ impl Diary for Yazio {
         let summary: wire::DailySummary =
             self.http.get("/user/widgets/daily-summary", &query).await?;
         summary.into_day(date)
+    }
+
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live.
+    async fn nutrients_daily(&self, start: Date, end: Date) -> Result<Vec<DayTotals>, DiaryError> {
+        let query = [("start", date_query(start)?), ("end", date_query(end)?)];
+        let rows: Vec<wire::DailyNutrients> = self.http.get(NUTRIENTS_DAILY, &query).await?;
+        rows.into_iter().map(|row| row.into_totals()).collect()
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError> {

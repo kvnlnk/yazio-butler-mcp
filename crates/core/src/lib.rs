@@ -54,6 +54,14 @@ pub struct Day {
     pub water_ml: Option<u32>,
 }
 
+/// One date's totals within a range. The [`period`] review validates the values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DayTotals {
+    pub date: Date,
+    pub consumed: Nutrition,
+    pub kcal_goal: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DiaryError {
     #[error("authentication failed")]
@@ -74,6 +82,8 @@ pub enum DiaryError {
 #[async_trait]
 pub trait Diary: Send + Sync {
     async fn day(&self, date: Date) -> Result<Day, DiaryError>;
+    /// Totals for `start` to `end`, both inclusive. Dates without a record are absent.
+    async fn nutrients_daily(&self, start: Date, end: Date) -> Result<Vec<DayTotals>, DiaryError>;
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError>;
     async fn product(&self, id: Uuid) -> Result<Product, DiaryError>;
     async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError>;
@@ -81,4 +91,5 @@ pub trait Diary: Send + Sync {
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
 }
 pub mod demo;
+pub mod period;
 pub mod preview;

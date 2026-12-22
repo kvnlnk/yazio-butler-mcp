@@ -2,6 +2,7 @@
 use crate::journal::{Journal, JournalError, Receipt, Status};
 use butler_core::{
     Day, Diary, DiaryError, Meal, Nutrition, Product,
+    period::{self, Period, PeriodError},
     preview::{self, Portion, PreviewError},
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -34,6 +35,14 @@ pub struct Butler {
 struct DayQuery {
     /// Local YYYY-MM-DD. Defaults to today.
     date: Option<Date>,
+}
+/// Local YYYY-MM-DD dates, both inclusive.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PeriodQuery {
+    start: Date,
+    /// Today at the latest.
+    end: Date,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -86,6 +95,8 @@ enum Failure {
     #[error(transparent)]
     Invalid(#[from] PreviewError),
     #[error(transparent)]
+    Period(#[from] PeriodError),
+    #[error(transparent)]
     Journal(#[from] JournalError),
     #[error("Read-only session")]
     ReadOnly,
@@ -93,6 +104,10 @@ enum Failure {
     Unsupported,
     #[error("No explicit confirmation received for this attempt.")]
     NotConfirmed,
+}
+
+fn local_date(now: Timestamp, zone: &TimeZone) -> Date {
+    now.to_zoned(zone.clone()).date()
 }
 
 fn respond(value: Result<impl Serialize, Failure>) -> CallToolResult {
@@ -106,8 +121,11 @@ fn respond(value: Result<impl Serialize, Failure>) -> CallToolResult {
                 Failure::NotConfirmed => "NOT_CONFIRMED",
                 Failure::Unsupported => "FORM_REQUIRED",
                 Failure::ReadOnly => "READ_ONLY",
-                Failure::Diary(_) | Failure::Invalid(PreviewError::Diary(_)) => "DIARY_ERROR",
+                Failure::Diary(_)
+                | Failure::Invalid(PreviewError::Diary(_))
+                | Failure::Period(PeriodError::Diary(_)) => "DIARY_ERROR",
                 Failure::Invalid(_) => "INVALID_MEAL",
+                Failure::Period(_) => "INVALID_PERIOD",
                 Failure::Journal(_) => "JOURNAL_ERROR",
             };
             CallToolResult::structured_error(json!({"code":code,"message":error.to_string()}))
@@ -160,7 +178,7 @@ impl Butler {
         }
     }
     fn today(&self) -> Date {
-        Timestamp::now().to_zoned(self.zone.clone()).date()
+        local_date(Timestamp::now(), &self.zone)
     }
 
     /// Get consumed, target and remaining calories and macros. A negative remainder means over target.
@@ -171,6 +189,16 @@ impl Butler {
                 .day(q.date.unwrap_or_else(|| self.today()))
                 .await
                 .map(Summary::from)
+                .map_err(Failure::from),
+        )
+    }
+
+    /// Review up to 31 days with averages. Logged days can be incomplete. Today is not averaged.
+    #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<Period>())]
+    async fn period(&self, Parameters(q): Parameters<PeriodQuery>) -> CallToolResult {
+        respond(
+            period::review(self.diary.as_ref(), q.start, q.end, self.today())
+                .await
                 .map_err(Failure::from),
         )
     }
@@ -320,6 +348,18 @@ impl ServerHandler for Butler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_date_changes_at_midnight_in_the_configured_zone() {
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        for (now, zone, day) in [
+            ("2026-01-14T22:59:59Z", &berlin, 14),
+            ("2026-01-14T23:00:00Z", &berlin, 15),
+            ("2026-01-14T23:00:00Z", &TimeZone::UTC, 14),
+        ] {
+            let expected = Date::new(2026, 1, day).unwrap();
+            assert_eq!(local_date(now.parse().unwrap(), zone), expected, "{now}");
+        }
+    }
     #[test]
     fn only_offers_protocols_compatible_with_server_prompts() {
         let server = Butler::new(
