@@ -4,6 +4,7 @@
 //! most once: after [`DiaryError::Unavailable`] or [`DiaryError::InvalidResponse`] the outcome is
 //! unknown, and callers should read the diary before trying again.
 mod http;
+mod intakes;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -11,12 +12,13 @@ mod wire;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use butler_core::{Day, DayTotals, Diary, DiaryError, Entry, Product};
+use butler_core::{Day, DayTotals, Diary, DiaryError, Entry, Product, intake::Intakes};
 use jiff::civil::Date;
 use reqwest::Method;
 use uuid::Uuid;
 
 use http::{Credentials, Http};
+use intakes::Loader;
 
 const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
@@ -134,6 +136,11 @@ impl Diary for Yazio {
         let query = [("date", date_query(date)?)];
         let items: wire::ConsumedItems = self.http.get(CONSUMED_ITEMS, &query).await?;
         items.into_entries(date)
+    }
+
+    /// Loads each product or recipe once per call and keeps nothing afterwards.
+    async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
+        Loader::new(&self.http).intakes(date).await
     }
 
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {

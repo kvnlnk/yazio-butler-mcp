@@ -4,11 +4,30 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `day` | Optional `date` | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. |
+| `day` | Optional `date` and `include_entries` (default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). |
 | `period` | Required `start` and `end`, both inclusive | One entry per date plus a summary. At most 31 days, ending today or earlier. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
+
+## Day entries
+
+`day` with `include_entries: true` adds `entries_complete` and `entries`. Without the flag the result contains neither.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `product`, `recipe` or `quick`. |
+| `meal`, `name`, `brand` | As logged. Only some products have a brand. |
+| `product_id`, `unit` | Products only. |
+| `amount` | Products only, in `unit`. |
+| `portions` | Recipes only. |
+| `nutrients` | `kcal`, `protein_g`, `carbs_g` and `fat_g` for the whole intake. Each can be absent. |
+
+Unknown fields are omitted. `entries_complete` is false if a required detail could not be read or rows may be missing. A brand is never required, and a quick entry only needs its name, meal and calories. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`. Totals remain available without the flag.
+
+Never add up entries to get daily totals. `consumed` comes from the diary itself.
+
+To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. The live format of recipes and quick entries is [not verified yet](live.md#checklist).
 
 ## Period review
 

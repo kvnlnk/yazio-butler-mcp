@@ -4,6 +4,8 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use intake::Intakes;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Unit {
@@ -87,9 +89,13 @@ pub trait Diary: Send + Sync {
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError>;
     async fn product(&self, id: Uuid) -> Result<Product, DiaryError>;
     async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError>;
+    /// Every kind of row with its details, for display only. Unreadable details leave a row
+    /// incomplete, while authentication errors fail the whole call.
+    async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError>;
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError>;
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
 }
 pub mod demo;
+pub mod intake;
 pub mod period;
 pub mod preview;

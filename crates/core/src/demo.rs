@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use jiff::{ToSpan, civil::Date};
 use uuid::Uuid;
 
+use crate::intake::{Intake, Intakes};
 use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit};
 
 const fn fixture_id(n: u128) -> Uuid {
@@ -145,6 +146,19 @@ impl Diary for Demo {
     async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
         let entries = self.lock()?;
         Ok(entries.iter().filter(|e| e.date == date).cloned().collect())
+    }
+
+    async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
+        let entries = self
+            .entries(date)
+            .await?
+            .iter()
+            .map(|entry| Ok(Intake::from_product(entry, self.find(entry.product_id)?)))
+            .collect::<Result<_, DiaryError>>()?;
+        Ok(Intakes {
+            complete: true,
+            entries,
+        })
     }
 
     /// Adds all entries or none.
@@ -310,6 +324,23 @@ mod tests {
         let day = demo.day(tomorrow).await.unwrap();
         assert_eq!(day.date, tomorrow);
         assert_eq!(day.consumed, Nutrition::default());
+    }
+
+    #[tokio::test]
+    async fn intakes_describe_each_entry_scaled_to_its_amount() {
+        let demo = Demo::new(today());
+        let intakes = demo.intakes(today()).await.unwrap();
+        assert!(intakes.complete);
+        let ids: Vec<_> = intakes.entries.iter().map(|row| row.product_id).collect();
+        assert_eq!(ids, [Some(OATS), Some(MILK), Some(BANANA)]);
+        let oats = &intakes.entries[0];
+        assert_eq!(oats.name.as_deref(), Some("Haferflocken"));
+        assert_eq!((oats.amount, oats.unit), (Some(50.0), Some(Unit::G)));
+        assert_eq!(oats.nutrients.kcal, Some(186.0));
+        assert_eq!(oats.nutrients.protein_g, Some(6.75));
+
+        let empty = demo.intakes(today().tomorrow().unwrap()).await.unwrap();
+        assert!(empty.complete && empty.entries.is_empty());
     }
 
     #[tokio::test]

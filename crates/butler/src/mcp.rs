@@ -2,6 +2,7 @@
 use crate::journal::{Journal, JournalError, Receipt, Status};
 use butler_core::{
     Day, Diary, DiaryError, Meal, Nutrition, Product,
+    intake::Intake,
     period::{self, Period, PeriodError},
     preview::{self, Portion, PreviewError},
 };
@@ -35,6 +36,9 @@ pub struct Butler {
 struct DayQuery {
     /// Local YYYY-MM-DD. Defaults to today.
     date: Option<Date>,
+    /// Also list each food.
+    #[serde(default)]
+    include_entries: bool,
 }
 /// Local YYYY-MM-DD dates, both inclusive.
 #[derive(Deserialize, JsonSchema)]
@@ -70,6 +74,12 @@ struct Summary {
     #[serde(flatten)]
     day: Day,
     remaining: Option<Nutrition>,
+    /// False if entries or details are missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries_complete: Option<bool>,
+    /// Never sum these. Use consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<Vec<Intake>>,
 }
 impl From<Day> for Summary {
     fn from(day: Day) -> Self {
@@ -80,7 +90,12 @@ impl From<Day> for Summary {
             carbs_g: goal.carbs_g - used.carbs_g,
             fat_g: goal.fat_g - used.fat_g,
         });
-        Self { day, remaining }
+        Self {
+            day,
+            remaining,
+            entries_complete: None,
+            entries: None,
+        }
     }
 }
 #[derive(Serialize, JsonSchema)]
@@ -181,16 +196,10 @@ impl Butler {
         local_date(Timestamp::now(), &self.zone)
     }
 
-    /// Get consumed, target and remaining calories and macros. A negative remainder means over target.
+    /// Get consumed, target and remaining calories and macros. A negative remainder means over target. Product entries can be repeated with log_meal.
     #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<Summary>())]
     async fn day(&self, Parameters(q): Parameters<DayQuery>) -> CallToolResult {
-        respond(
-            self.diary
-                .day(q.date.unwrap_or_else(|| self.today()))
-                .await
-                .map(Summary::from)
-                .map_err(Failure::from),
-        )
+        respond(self.summarize(q).await)
     }
 
     /// Review up to 31 days with averages. Logged days can be incomplete. Today is not averaged.
@@ -222,7 +231,7 @@ impl Butler {
         )
     }
 
-    /// Log one meal with product IDs from find_food. The client must confirm the complete preview.
+    /// Log one meal with product IDs from find_food or day. The client must confirm the complete preview.
     #[tool(annotations(read_only_hint=false,destructive_hint=false),output_schema=schema_for_output::<Receipt>())]
     async fn log_meal(
         &self,
@@ -244,6 +253,17 @@ impl Butler {
 }
 
 impl Butler {
+    async fn summarize(&self, q: DayQuery) -> Result<Summary, Failure> {
+        let date = q.date.unwrap_or_else(|| self.today());
+        let mut summary = Summary::from(self.diary.day(date).await?);
+        if q.include_entries {
+            let intakes = self.diary.intakes(date).await?;
+            summary.entries_complete = Some(intakes.complete);
+            summary.entries = Some(intakes.entries);
+        }
+        Ok(summary)
+    }
+
     async fn log(&self, q: LogMeal, ctx: &RequestContext<RoleServer>) -> Result<Receipt, Failure> {
         let journal = self.journal.as_ref().ok_or(Failure::ReadOnly)?;
         let diary = self.diary.as_ref();
@@ -348,6 +368,72 @@ impl ServerHandler for Butler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use butler_core::{DayTotals, Entry, intake::Intakes};
+
+    /// Totals work, but listing entries fails to authenticate.
+    struct TotalsOnly;
+
+    #[async_trait::async_trait]
+    impl Diary for TotalsOnly {
+        async fn day(&self, date: Date) -> Result<Day, DiaryError> {
+            Ok(Day {
+                date,
+                consumed: Nutrition::default(),
+                goal: None,
+                water_ml: Some(750),
+            })
+        }
+        async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+            unreachable!()
+        }
+        async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
+            unreachable!()
+        }
+        async fn product(&self, _: Uuid) -> Result<Product, DiaryError> {
+            unreachable!()
+        }
+        async fn entries(&self, _: Date) -> Result<Vec<Entry>, DiaryError> {
+            unreachable!()
+        }
+        async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+            Err(DiaryError::Authentication)
+        }
+        async fn add(&self, _: &[Entry]) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn remove(&self, _: &[Uuid]) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn day_reads_entries_only_on_request_and_reports_their_errors() {
+        let server = Butler::new(Arc::new(TotalsOnly), None, TimeZone::UTC, true);
+        let day = async |args| {
+            let query = serde_json::from_value(args).unwrap();
+            server.day(Parameters(query)).await
+        };
+        let expected = json!({
+            "date": "2026-01-14",
+            "consumed": {"kcal": 0.0, "protein_g": 0.0, "carbs_g": 0.0, "fat_g": 0.0},
+            "goal": null,
+            "water_ml": 750,
+            "remaining": null,
+        });
+        for args in [
+            json!({"date": "2026-01-14"}),
+            json!({"date": "2026-01-14", "include_entries": false}),
+        ] {
+            assert_eq!(day(args).await.structured_content, Some(expected.clone()));
+        }
+        let failed = day(json!({"include_entries": true})).await;
+        assert_eq!(failed.is_error, Some(true));
+        assert_eq!(
+            failed.structured_content,
+            Some(json!({"code": "DIARY_ERROR", "message": "authentication failed"}))
+        );
+    }
+
     #[test]
     fn local_date_changes_at_midnight_in_the_configured_zone() {
         let berlin = TimeZone::get("Europe/Berlin").unwrap();
