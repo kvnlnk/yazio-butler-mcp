@@ -24,8 +24,10 @@ The rules above apply to every step. For relative dates such as yesterday, call 
 **Weekly review**
 
 1. Call period with end set to yesterday and start six days earlier, unless the user names another range.
-2. Report average with logged_days, then list missing days. Compare calories with each day's kcal_goal and protein with protein_goal_days. Skip any comparison whose goal is null.
-3. If average is null, say that nothing was logged. Never treat missing days as zero.
+2. Report average with logged_days, then list missing days. Never treat missing days as zero.
+3. Compare a day's calories only with its own kcal_goal, and protein grams only with protein_goal_g. Report protein_goal_days as a count out of logged_days, such as 1 of 3 days. Skip a comparison if either value is null, and skip the count if logged_days is 0.
+4. If average is null, say that the range has no logged past days to average, not that nothing was logged.
+5. If a day is in_progress and its consumed is not null, report it separately as today so far.
 
 **Repeat a meal**
 

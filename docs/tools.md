@@ -40,7 +40,7 @@ Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
 | `missing` | A past date without a record. `consumed` is null. |
 | `in_progress` | Today in `BUTLER_TIMEZONE`. `consumed` is null until there is a record. |
 
-`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`.
+`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`. A null `average` does not mean that nothing was logged, because today can still have a `consumed` value.
 
 `protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
 
