@@ -1,6 +1,6 @@
 # Connect Claude Code
 
-Run Butler on the same host as Claude Code. Follow the [quick start](../README.md#quick-start) to build the executable and keep it at a stable absolute path. Live use through Claude Code has not been verified yet.
+Run Butler on the same host as Claude Code. Follow the [quick start](../README.md#quick-start) to build the executable and keep it at a stable absolute path. The demo has been tested with Claude Code 2.1.355, both interactively and with `claude -p`. Live use through Claude Code has not been verified yet.
 
 You need one registration named `yazio`. Start with the demo, then replace it with a read-only live server. Enable writes last, and only if you want them.
 
@@ -19,7 +19,11 @@ Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected w
 3. Ask again and confirm the form. The total rises to 463.5 kcal.
 4. Ask to undo that snack and confirm the new form. The total returns to 369 kcal.
 
+To confirm a form, select `confirm`, press Space to set it and then choose **Accept**. Accepting without setting `confirm` changes nothing.
+
 Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, meal, products and amounts, authorizes a change.
+
+Adding and undoing the snack were tested this way. Declining a form has not been tested in Claude Code yet.
 
 For tool-use guidance, copy [the optional skill](../skills/yazio-butler/SKILL.md) to `~/.claude/skills/yazio-butler/SKILL.md`. It covers a weekly review, repeating a meal, adding a missed meal and dinner ideas.
 
@@ -73,6 +77,8 @@ claude -p "Review my last seven full days in YAZIO." \
   --allowedTools "mcp__yazio__day,mcp__yazio__period"
 ```
 
+With the demo, `claude -p` has returned correct results from `day` with entries, `period` and `recent_foods` for dinner.
+
 If writes are enabled, an unattended `log_meal` or `undo` still changes nothing without a confirmed form. Log meals in an interactive session instead.
 
 ## Troubleshooting
@@ -83,7 +89,7 @@ If writes are enabled, an unattended `log_meal` or `undo` still changes nothing 
 | `yazio` already exists | Remove it first, using the scope in which it was added. |
 | `log_meal` and `undo` are missing | The server is read-only. See [Switch modes](#switch-modes). |
 | `FORM_REQUIRED` | The client does not support forms. Update Claude Code and use an interactive session. |
-| `NOT_CONFIRMED` | The form was declined, expired or could not be answered. Nothing was changed. |
+| `NOT_CONFIRMED` | The form was declined, expired, could not be answered or was accepted without setting `confirm`. Nothing was changed. |
 | `DIARY_ERROR` with `authentication failed` | Check the credentials in the environment, then start a new session. |
 | Goals or `remaining` are null | YAZIO returned no goal. Butler does not estimate one. |
 

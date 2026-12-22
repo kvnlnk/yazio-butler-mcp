@@ -28,7 +28,7 @@ Unknown fields are omitted. `entries_complete` is false if a required detail cou
 
 Never add up entries to get daily totals. `consumed` comes from the diary itself.
 
-To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. The live format of recipes and quick entries is [not verified yet](live.md#checklist).
+To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
 
 ## Period review
 
@@ -44,7 +44,9 @@ Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
 
 `protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
 
-A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO.
+
+On one account, a week of live results [matched individual `day` reads](live.md#follow-up-test). A full week has not been compared with the app. It is also open whether `kcal_goal` includes activity.
 
 ## Recent foods
 
@@ -60,7 +62,9 @@ Each item in `products` has the fields of a `find_food` product and three more.
 
 Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
 
-The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again.
+
+On one account, sampled live results [matched `day`](live.md#follow-up-test). The order of the underlying list, the limit of 100 and the counts have not been checked independently.
 
 ## Example meal
 
