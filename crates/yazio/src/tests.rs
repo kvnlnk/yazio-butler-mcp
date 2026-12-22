@@ -1,6 +1,7 @@
 //! Exercises the adapter against a local mock server; nothing here reaches YAZIO.
 use std::time::Duration;
 
+use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, PeriodError, review};
 use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::Date;
@@ -685,6 +686,289 @@ async fn entries_rejects_malformed_records() {
             "{field}"
         );
     }
+}
+
+// --- Intakes ---
+
+const RECIPE: Uuid = Uuid::from_u128(0x30);
+
+fn eaten(details: Value) -> Value {
+    let mut item = json!({"id": ENTRY, "date": "2026-12-17 08:00:00", "daytime": "breakfast"});
+    let fields = item.as_object_mut().unwrap();
+    fields.extend(details.as_object().unwrap().clone());
+    item
+}
+
+fn eaten_product(amount: f64) -> Value {
+    eaten(json!({"product_id": PRODUCT, "amount": amount}))
+}
+
+fn eaten_recipe(portions: f64) -> Value {
+    eaten(json!({"recipe_id": RECIPE, "portion_count": portions}))
+}
+
+fn items(products: Value, recipes: Value, quick: Value) -> Value {
+    json!({"products": products, "recipe_portions": recipes, "simple_products": quick})
+}
+
+fn recipe() -> Value {
+    json!({"name": "Chili", "nutrients": nutrients(400.0, 30.0, 40.0, 10.0)})
+}
+
+/// Reads one day whose only row has the given details.
+async fn only_intake(items: Value, detail_route: &str, detail: Value) -> (bool, Intake) {
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/user/consumed-items", items).await;
+    mock_get(&server, detail_route, detail).await;
+    let Intakes {
+        complete,
+        mut entries,
+    } = yazio.intakes(date()).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    (complete, entries.remove(0))
+}
+
+#[tokio::test]
+async fn intakes_cover_every_kind_and_load_each_detail_once() {
+    let (server, yazio) = signed_in().await;
+    let quick = [
+        eaten(json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}})),
+        eaten(json!({"name": "Shake", "nutrients": nutrients(100.0, 20.0, 4.0, 1.0)})),
+    ];
+    let body = items(
+        json!([eaten_product(200.0), eaten_product(50.0)]),
+        json!([eaten_recipe(1.5), eaten_recipe(1.0)]),
+        json!(quick),
+    );
+    Mock::given(path("/v15/user/consumed-items"))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (route, body) in [
+        (format!("/v15/products/{PRODUCT}"), hit(1)),
+        (format!("/v15/recipes/{RECIPE}"), recipe()),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let intakes = yazio.intakes(date()).await.unwrap();
+    assert!(intakes.complete);
+    let row = |kind, name: &str, [kcal, protein_g, carbs_g, fat_g]: [f64; 4]| Intake {
+        meal: Some(Meal::Breakfast),
+        name: Some(name.into()),
+        nutrients: Nutrients {
+            kcal: Some(kcal),
+            protein_g: Some(protein_g),
+            carbs_g: Some(carbs_g),
+            fat_g: Some(fat_g),
+        },
+        ..Intake::new(kind)
+    };
+    let product = |amount, nutrients| Intake {
+        brand: Some("Dairy".into()),
+        product_id: Some(PRODUCT),
+        unit: Some(Unit::G),
+        amount: Some(amount),
+        ..row(IntakeKind::Product, "Skyr", nutrients)
+    };
+    let recipe = |portions, nutrients| Intake {
+        portions: Some(portions),
+        ..row(IntakeKind::Recipe, "Chili", nutrients)
+    };
+    let kcal_only = Intake {
+        nutrients: Nutrients {
+            kcal: Some(250.0),
+            ..Default::default()
+        },
+        ..row(IntakeKind::Quick, "Cake", [0.0; 4])
+    };
+    assert_eq!(
+        intakes.entries,
+        [
+            product(200.0, [100.0, 50.0, 25.0, 0.0]),
+            product(50.0, [25.0, 12.5, 6.25, 0.0]),
+            recipe(1.5, [600.0, 45.0, 60.0, 15.0]),
+            recipe(1.0, [400.0, 30.0, 40.0, 10.0]),
+            kcal_only,
+            row(IntakeKind::Quick, "Shake", [100.0, 20.0, 4.0, 1.0]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_details_leave_incomplete_rows_and_are_not_requested_again() {
+    for status in [403, 404, 429, 500] {
+        let (server, yazio) = signed_in().await;
+        let body = items(
+            json!([eaten_product(200.0), eaten_product(50.0)]),
+            json!([eaten_recipe(1.5), eaten_recipe(1.0)]),
+            json!([]),
+        );
+        mock_get(&server, "/user/consumed-items", body).await;
+        for route in [
+            format!("/v15/products/{PRODUCT}"),
+            format!("/v15/recipes/{RECIPE}"),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let intakes = yazio.intakes(date()).await.unwrap();
+        assert!(!intakes.complete);
+        assert_eq!(intakes.entries.len(), 4);
+        let product = Intake {
+            meal: Some(Meal::Breakfast),
+            product_id: Some(PRODUCT),
+            amount: Some(200.0),
+            ..Intake::new(IntakeKind::Product)
+        };
+        let recipe = Intake {
+            meal: Some(Meal::Breakfast),
+            portions: Some(1.5),
+            ..Intake::new(IntakeKind::Recipe)
+        };
+        assert_eq!(intakes.entries[0], product, "{status}");
+        assert_eq!(intakes.entries[2], recipe, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn unauthorized_details_abort_the_whole_read() {
+    for (body, route) in [
+        (
+            items(json!([eaten_product(1.0)]), json!([]), json!([])),
+            format!("/v15/products/{PRODUCT}"),
+        ),
+        (
+            items(json!([]), json!([eaten_recipe(1.0)]), json!([])),
+            format!("/v15/recipes/{RECIPE}"),
+        ),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, "/user/consumed-items", body).await;
+        // The existing renewal after a 401 asks a second time.
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert_eq!(yazio.intakes(date()).await, Err(DiaryError::Authentication));
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_item_list_is_an_error() {
+    for (status, error) in [
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (500, DiaryError::Unavailable),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(path("/v15/user/consumed-items"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        assert_eq!(yazio.intakes(date()).await, Err(error));
+    }
+    for body in [json!([]), json!({}), json!({"products": "none"})] {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, "/user/consumed-items", body).await;
+        assert_eq!(
+            yazio.intakes(date()).await,
+            Err(DiaryError::InvalidResponse)
+        );
+    }
+    // A single missing list could hide rows.
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/user/consumed-items", json!({"products": []})).await;
+    let intakes = yazio.intakes(date()).await.unwrap();
+    assert!(!intakes.complete && intakes.entries.is_empty());
+}
+
+#[tokio::test]
+async fn malformed_items_keep_their_readable_fields() {
+    let route = format!("/products/{PRODUCT}");
+    for (field, value) in [
+        ("date", json!("2026-12-18 00:00:00")),
+        ("date", json!("yesterday")),
+        ("daytime", json!("brunch")),
+        ("amount", json!(-1)),
+        ("amount", Value::Null),
+        ("product_id", json!("not-a-uuid")),
+        ("product_id", json!(Uuid::nil())),
+    ] {
+        let mut item = eaten_product(100.0);
+        item[field] = value;
+        let body = items(json!([item]), json!([]), json!([]));
+        let (complete, row) = only_intake(body, &route, hit(1)).await;
+        assert!(!complete, "{field}");
+        // Without a valid date the meal is unknown too.
+        let meal = !["date", "daytime"].contains(&field);
+        assert_eq!(row.meal.is_some(), meal, "{field}");
+        assert_eq!(row.amount.is_some(), field != "amount");
+        assert_eq!(row.product_id.is_some(), field != "product_id");
+        assert_eq!(row.name.is_some(), field != "product_id");
+        let scaled = !["amount", "product_id"].contains(&field);
+        assert_eq!(row.nutrients.kcal, scaled.then_some(50.0), "{field}");
+    }
+
+    let body = items(json!(["?"]), json!([]), json!([]));
+    let (complete, row) = only_intake(body, &route, hit(1)).await;
+    assert!(!complete);
+    assert_eq!(row, Intake::new(IntakeKind::Product));
+}
+
+#[tokio::test]
+async fn malformed_details_hide_only_what_is_unreadable() {
+    let product = || items(json!([eaten_product(100.0)]), json!([]), json!([]));
+    let route = format!("/products/{PRODUCT}");
+
+    let mut detail = hit(1);
+    detail["base_unit"] = json!("oz");
+    detail["nutrients"]["nutrient.fat"] = json!("many");
+    detail["nutrients"]["nutrient.carb"] = Value::Null;
+    let (complete, row) = only_intake(product(), &route, detail).await;
+    assert!(!complete);
+    assert_eq!((row.name.as_deref(), row.unit), (Some("Skyr"), None));
+    let expected = Nutrients {
+        kcal: Some(50.0),
+        protein_g: Some(25.0),
+        ..Default::default()
+    };
+    assert_eq!(row.nutrients, expected);
+
+    // One value per 100 g makes the basis of all of them doubtful.
+    let mut detail = hit(1);
+    detail["nutrients"] = nutrients(370.0, 1.0, 1.0, 1.0);
+    let (complete, row) = only_intake(product(), &route, detail).await;
+    assert!(!complete);
+    assert_eq!(row.nutrients, Nutrients::default());
+
+    // Only the brand may be absent.
+    for (field, still_complete) in [("producer", true), ("name", false), ("nutrients", false)] {
+        let mut detail = hit(1);
+        detail[field] = Value::Null;
+        let (complete, _) = only_intake(product(), &route, detail).await;
+        assert_eq!(complete, still_complete, "{field}");
+    }
+
+    let mut quick = eaten(json!({"name": "Cake", "nutrients": nutrients(9.0, 1.0, 1.0, 1.0)}));
+    quick["nutrients"]["nutrient.protein"] = json!(-1);
+    let body = items(json!([]), json!([]), json!([quick]));
+    let (complete, row) = only_intake(body, &route, hit(1)).await;
+    assert!(!complete);
+    assert_eq!(
+        (row.nutrients.kcal, row.nutrients.protein_g),
+        (Some(9.0), None)
+    );
 }
 
 // --- Writes ---

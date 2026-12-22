@@ -7,12 +7,12 @@ use uuid::Uuid;
 
 use crate::MAX_AMOUNT;
 
-const DATE_TIME: &str = "%Y-%m-%d %H:%M:%S";
+pub const DATE_TIME: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Upper bounds per 1 g/ml. Pure fat has 9 kcal and 1 g of fat per gram; the slack covers dense
 /// liquids and sloppy user-made products, while values that are really per 100 g still stand out.
-const MAX_KCAL_PER_UNIT: f64 = 20.0;
-const MAX_MACRO_PER_UNIT: f64 = 2.0;
+pub const MAX_KCAL_PER_UNIT: f64 = 20.0;
+pub const MAX_MACRO_PER_UNIT: f64 = 2.0;
 
 #[derive(Deserialize)]
 struct Nutrients {
@@ -273,7 +273,7 @@ fn check(valid: bool) -> Result<(), DiaryError> {
     valid.then_some(()).ok_or(DiaryError::InvalidResponse)
 }
 
-fn non_blank(value: &str) -> Option<String> {
+pub fn non_blank(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }

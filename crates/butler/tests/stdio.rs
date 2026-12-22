@@ -109,6 +109,87 @@ async fn requires_confirmation_and_undo_targets_one_operation() {
 }
 
 #[tokio::test]
+async fn day_lists_entries_only_on_request() {
+    let mut c = Client::start(false, true).await;
+    let absent = c.call("day", json!({})).await["result"]["structuredContent"].clone();
+    let off = c.call("day", json!({"include_entries":false})).await;
+    assert_eq!(off["result"]["structuredContent"], absent);
+    let mut keys: Vec<_> = absent.as_object().unwrap().keys().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["consumed", "date", "goal", "remaining", "water_ml"]);
+
+    let on = c.call("day", json!({"include_entries":true})).await;
+    let mut on = on["result"]["structuredContent"].clone();
+    let on = on.as_object_mut().unwrap();
+    assert_eq!(on.remove("entries_complete"), Some(json!(true)));
+    let entries = on.remove("entries").unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 3);
+    assert_eq!(
+        entries[2],
+        json!({
+            "kind":"product","meal":"breakfast","name":"Banana",
+            "product_id":"00000000-0000-4000-8000-000000000002","unit":"g","amount":100.0,
+            "nutrients":{"kcal":89.0,"protein_g":1.1,"carbs_g":22.8,"fat_g":0.3},
+        })
+    );
+    assert_eq!(json!(on), absent);
+}
+
+/// Accepts the one expected confirmation and returns the final reply.
+async fn accept(c: &mut Client, prompt: Value) -> Value {
+    assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+    let answer = json!({"action":"accept","content":{"confirm":true}});
+    c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":answer}))
+        .await;
+    c.read().await
+}
+
+#[tokio::test]
+async fn breakfast_is_repeated_on_another_date_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let day = c.call("day", json!({"include_entries":true})).await;
+    let day = &day["result"]["structuredContent"];
+    let today: Date = day["date"].as_str().unwrap().parse().unwrap();
+    let tomorrow = today.tomorrow().unwrap();
+    let items: Vec<_> = day["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["meal"] == "breakfast")
+        .map(|entry| {
+            json!({
+                "product_id":entry["product_id"],"amount":entry["amount"],"unit":entry["unit"],
+            })
+        })
+        .collect();
+    assert_eq!(items.len(), 3);
+    let query = json!({"date":tomorrow,"include_entries":true});
+    let before = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(before["entries"], json!([]));
+
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":tomorrow,"meal":"breakfast","items":items});
+    let prompt = c.call("log_meal", args).await;
+    let result = accept(&mut c, prompt).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "applied",
+        "{result}"
+    );
+    let copied = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(copied["entries"], day["entries"]);
+    assert_eq!(copied["consumed"], day["consumed"]);
+
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let result = accept(&mut c, prompt).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "undone",
+        "{result}"
+    );
+    let after = c.call("day", query).await["result"]["structuredContent"].clone();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
 async fn unsupported_client_and_read_only_mode_cannot_write() {
     for read_only in [true, false] {
         let mut c = Client::start(false, read_only).await;

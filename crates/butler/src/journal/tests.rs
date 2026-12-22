@@ -4,7 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use butler_core::{Day, DayTotals, Meal, Product};
+use butler_core::{Day, DayTotals, Meal, Product, intake::Intakes};
 use jiff::civil::Date;
 use tempfile::TempDir;
 
@@ -97,6 +97,9 @@ impl Diary for Fake {
             .into_iter()
             .filter(|e| e.date == date)
             .collect())
+    }
+    async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+        unreachable!()
     }
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
         *self.adds.lock().unwrap() += 1;
