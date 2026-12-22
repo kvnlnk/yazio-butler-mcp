@@ -1810,21 +1810,26 @@ async fn empty_saved_lists_are_complete() {
 }
 
 #[tokio::test]
-async fn unreadable_saved_rows_are_reported_unless_all_are_unreadable() {
+async fn unreadable_saved_rows_are_incomplete_but_malformed_lists_are_errors() {
     let good = saved_meal("Lunch", json!([]), json!([]), json!([]));
     let bad_products = json!([{"product_id": "?", "amount": 1}, saved_product(0x10, 1.0)]);
     let bad_product = json!([{"product_id": "?", "amount": 1}]);
     let empty = json!([]);
     for (kind, lists, listed) in [
         (SavedKind::Meals, vec![(MEALS, json!(["?", good]))], Some(1)),
-        (SavedKind::Meals, vec![(MEALS, json!(["?", {}]))], None),
+        (SavedKind::Meals, vec![(MEALS, json!(["?", {}]))], Some(0)),
         (SavedKind::Meals, vec![(MEALS, json!({}))], None),
         (
             SavedKind::Recipes,
             vec![(RECIPES, json!([7, RECIPE]))],
             Some(1),
         ),
-        (SavedKind::Recipes, vec![(RECIPES, json!([7, "?"]))], None),
+        (
+            SavedKind::Recipes,
+            vec![(RECIPES, json!([7, "?"]))],
+            Some(0),
+        ),
+        (SavedKind::Recipes, vec![(RECIPES, json!({}))], None),
         (
             SavedKind::Favorites,
             vec![
@@ -1845,7 +1850,23 @@ async fn unreadable_saved_rows_are_reported_unless_all_are_unreadable() {
         (
             SavedKind::Favorites,
             vec![
+                (FAVORITE_PRODUCTS, bad_product.clone()),
+                (FAVORITE_RECIPES, json!([{"recipe_id": 7}])),
+            ],
+            Some(0),
+        ),
+        (
+            SavedKind::Favorites,
+            vec![
                 (FAVORITE_PRODUCTS, bad_product),
+                (FAVORITE_RECIPES, json!({})),
+            ],
+            Some(0),
+        ),
+        (
+            SavedKind::Favorites,
+            vec![
+                (FAVORITE_PRODUCTS, json!({})),
                 (FAVORITE_RECIPES, json!({})),
             ],
             None,
@@ -1996,15 +2017,15 @@ async fn authentication_errors_abort_saved_foods() {
         (FAVORITE_PRODUCTS, &products),
         (FAVORITE_RECIPES, &recipes),
     ];
-    // The renewal after a 401 asks a second time, then nothing else is requested.
+    // The renewal after a 401 repeats a list, but never a detail. Then nothing else is requested.
     for (kind, refused, requests) in [
         (SavedKind::Meals, MEALS, 2),
-        (SavedKind::Meals, "/products/", 3),
+        (SavedKind::Meals, "/products/", 2),
         (SavedKind::Recipes, RECIPES, 2),
-        (SavedKind::Recipes, "/recipes/", 3),
+        (SavedKind::Recipes, "/recipes/", 2),
         (SavedKind::Favorites, FAVORITE_PRODUCTS, 2),
         (SavedKind::Favorites, FAVORITE_RECIPES, 3),
-        (SavedKind::Favorites, "/products/", 4),
+        (SavedKind::Favorites, "/products/", 3),
     ] {
         let (server, yazio) = signed_in().await;
         Mock::given(path_regex(format!("^/v15{refused}")))
@@ -2021,6 +2042,75 @@ async fn authentication_errors_abort_saved_foods() {
             "{refused}"
         );
         assert_eq!(data_requests(&server).await.len(), requests, "{refused}");
+    }
+}
+
+/// The token is revoked while details are loading, and a renewed one would work.
+#[tokio::test]
+async fn a_refused_saved_detail_is_never_repeated_within_the_call() {
+    let products: Vec<_> = (1..=41).map(|n| saved_product(n, 1.0)).collect();
+    let products = json!(products);
+    let meals = json!([saved_meal("Lunch", products.clone(), json!([]), json!([]))]);
+    let ids = json!((1..=41).map(Uuid::from_u128).collect::<Vec<_>>());
+    for (kind, name, collection) in [
+        (SavedKind::Meals, None, "products"),
+        (SavedKind::Recipes, Some("pizza"), "recipes"),
+        (SavedKind::Favorites, Some("pizza"), "products"),
+    ] {
+        for position in [1, 17, 40] {
+            let server = MockServer::start().await;
+            mock_grant(
+                &server,
+                json!({"grant_type": "password"}),
+                token(1, 3600),
+                1,
+            )
+            .await;
+            mock_grant(
+                &server,
+                json!({"grant_type": "refresh_token", "refresh_token": "refresh-1"}),
+                token(2, 3600),
+                1,
+            )
+            .await;
+            let refused = format!("/v15/{collection}/{}", Uuid::from_u128(position));
+            Mock::given(path(refused.clone()))
+                .and(header("authorization", "Bearer access-1"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(1)
+                .mount(&server)
+                .await;
+            for (route, body) in [
+                (MEALS, &meals),
+                (RECIPES, &ids),
+                (FAVORITE_PRODUCTS, &products),
+                (FAVORITE_RECIPES, &json!([])),
+            ] {
+                mock_get(&server, route, body.clone()).await;
+            }
+            mock_details(&server).await;
+
+            let yazio = client(&server);
+            assert_eq!(
+                yazio.saved_foods(kind, name).await,
+                Err(DiaryError::Authentication)
+            );
+            let details = async || {
+                let mut requests = data_requests(&server).await;
+                requests.retain(|path| !path.starts_with("/v15/user/"));
+                requests
+            };
+            let sent = details().await;
+            assert_eq!(sent.len(), position as usize, "{kind:?}");
+            assert_eq!(sent.last(), Some(&refused));
+            let unique: HashSet<_> = sent.iter().collect();
+            assert_eq!(unique.len(), sent.len());
+
+            // The refused token was dropped, so the next call renews it and works.
+            let saved = yazio.saved_foods(kind, name).await.unwrap();
+            assert!(!saved.complete);
+            assert_eq!(details().await.len(), sent.len() + 40);
+        }
     }
 }
 

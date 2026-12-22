@@ -81,20 +81,26 @@ impl fmt::Debug for Cache {
 pub struct Loader<'a> {
     http: &'a Http,
     cache: &'a mut Cache,
-    /// How many more records may be requested. Beyond that, unknown records count as failed.
-    budget: usize,
+    /// How many more detail requests may be sent, if limited. Beyond that, unknown records count as
+    /// failed.
+    budget: Option<usize>,
 }
 
 impl<'a> Loader<'a> {
     pub fn new(http: &'a Http, cache: &'a mut Cache) -> Self {
-        Self::with_budget(http, cache, usize::MAX)
-    }
-
-    pub fn with_budget(http: &'a Http, cache: &'a mut Cache, budget: usize) -> Self {
         Self {
             http,
             cache,
-            budget,
+            budget: None,
+        }
+    }
+
+    /// Sends at most `budget` detail requests. To keep that exact, a request refused with a 401
+    /// fails at once instead of being repeated with a renewed token.
+    pub fn with_budget(http: &'a Http, cache: &'a mut Cache, budget: usize) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::new(http, cache)
         }
     }
 
@@ -201,11 +207,15 @@ impl<'a> Loader<'a> {
         if let Some(known) = self.cache.0.get(&path) {
             return Ok(known.clone());
         }
-        let Some(budget) = self.budget.checked_sub(1) else {
-            return Ok(Details::default());
+        let result = match &mut self.budget {
+            None => self.http.find(&path).await,
+            Some(0) => return Ok(Details::default()),
+            Some(budget) => {
+                *budget -= 1;
+                self.http.find_once(&path).await
+            }
         };
-        self.budget = budget;
-        let details = match self.http.find(&path).await {
+        let details = match result {
             Ok(body) => parse(Record::new(body)),
             Err(DiaryError::Authentication) => return Err(DiaryError::Authentication),
             Err(_) => Details::default(),

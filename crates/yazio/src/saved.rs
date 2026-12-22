@@ -43,7 +43,7 @@ async fn meals(
     loader: &mut Loader<'_>,
     filter: &NameFilter,
 ) -> Result<SavedFoods, DiaryError> {
-    let (rows, mut complete) = readable(http.get(MEALS, &[]).await?, meal)?;
+    let (rows, mut complete) = readable(http.get(MEALS, &[]).await?, meal);
     let mut meals = Vec::new();
     for (name, lists) in rows {
         // Whether an unnamed meal was asked for is unknown.
@@ -71,7 +71,7 @@ async fn recipes(
     loader: &mut Loader<'_>,
     filter: &NameFilter,
 ) -> Result<SavedFoods, DiaryError> {
-    let (mut ids, mut complete) = readable(http.get(RECIPES, &[]).await?, recipe_id)?;
+    let (mut ids, mut complete) = readable(http.get(RECIPES, &[]).await?, recipe_id);
     let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(*id));
     let mut recipes = Vec::new();
@@ -104,12 +104,9 @@ async fn favorites(
     let mut rows = Vec::new();
     let mut errors = Vec::new();
     for (path, kind, key) in FAVORITES {
-        let list = match http.get(path, &[]).await {
-            Ok(list) => readable(list, |row| favorite(row, key)),
-            Err(error) => Err(error),
-        };
-        match list {
-            Ok((list, all)) => {
+        match http.get(path, &[]).await {
+            Ok(list) => {
+                let (list, all) = readable(list, |row| favorite(row, key));
                 complete &= all;
                 rows.extend(list.into_iter().enumerate().map(|(n, row)| (n, kind, row)));
             }
@@ -141,19 +138,12 @@ async fn favorites(
     Ok(SavedFoods::favorites(complete, favorites))
 }
 
-/// Parses the usable rows and tells whether that were all. If there are rows but none is usable,
-/// the format itself is probably not what we expect.
-fn readable<T>(
-    rows: Vec<Value>,
-    parse: impl FnMut(Value) -> Option<T>,
-) -> Result<(Vec<T>, bool), DiaryError> {
+/// Parses the usable rows and tells whether those were all.
+fn readable<T>(rows: Vec<Value>, parse: impl FnMut(Value) -> Option<T>) -> (Vec<T>, bool) {
     let total = rows.len();
     let parsed: Vec<T> = rows.into_iter().filter_map(parse).collect();
-    if total > 0 && parsed.is_empty() {
-        return Err(DiaryError::InvalidResponse);
-    }
     let all = parsed.len() == total;
-    Ok((parsed, all))
+    (parsed, all)
 }
 
 /// Name and item lists. A meal needs at least one of them.
