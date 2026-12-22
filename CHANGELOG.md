@@ -8,6 +8,7 @@
 - Added a read-only `recent_foods` tool for meal ideas. It ranks up to 15 products from the last 100 diary entries, optionally for one meal. Sampled live results matched the diary on one account.
 - The `log_meal` form now notes products already logged for the same date and meal, with their amounts. The notice never blocks the addition. If the diary cannot be read, no form is shown and nothing is written.
 - Added a [Claude Code guide](docs/claude-code.md) and an error reference. The optional skill now has short workflows for a weekly review, repeating a meal, adding a missed meal and dinner ideas. The weekly review reports today separately from the averages. The demo has been tested with Claude Code 2.1.355. Live use through it is still unverified.
+- Added an [installation guide](INSTALL.md) for Linux that people and local assistants can follow. It covers a stable binary path, client registration, private credentials, verification, updates and removal. Live use in the named clients is still unverified.
 - Added a synthetic diary and standalone preview for account-free testing.
 - Added opt-in live writes with form confirmation and a local SQLite operation journal.
 - Added live setup with only a YAZIO email and password for binaries built with `scripts/build-live.py`. A custom OAuth client remains optional. Login has worked on one account.
