@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, PeriodError, review};
+use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
 use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
 use jiff::civil::Date;
 use serde_json::{Value, json};
@@ -969,6 +970,272 @@ async fn malformed_details_hide_only_what_is_unreadable() {
         (row.nutrients.kcal, row.nutrients.protein_g),
         (Some(9.0), None)
     );
+}
+
+// --- Recent foods ---
+
+const LATEST: &str = "/user/consumed-items/latest";
+
+fn latest(product: u128, amount: f64, daytime: &str, date: &str) -> Value {
+    json!({
+        "id": ENTRY, "type": "product", "product_id": Uuid::from_u128(product),
+        "date": date, "daytime": daytime, "amount": amount,
+        "serving": null, "serving_quantity": null,
+    })
+}
+
+fn product_route(n: u128) -> String {
+    format!("/products/{}", Uuid::from_u128(n))
+}
+
+/// Paths of all requests except logins.
+async fn data_requests(server: &MockServer) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    let paths = requests.iter().map(|request| request.url.path().to_owned());
+    paths.filter(|path| path != "/v15/oauth/token").collect()
+}
+
+fn product_ids(recent: &RecentFoods) -> Vec<u128> {
+    let ids = recent.products.iter().map(|row| row.product.id.as_u128());
+    ids.collect()
+}
+
+#[tokio::test]
+async fn recent_foods_need_16_requests_first_and_one_when_repeated() {
+    let (server, yazio) = signed_in().await;
+    let rows: Vec<_> = (0..100)
+        .map(|n| latest(n % 20 + 1, 50.0, "dinner", "2026-12-17 19:00:00"))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/v15{LATEST}")))
+        .and(query_param("limit", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for n in 1..=20 {
+        mock_get(&server, &product_route(n), hit(n)).await;
+    }
+
+    let first = yazio.recent_foods(Some(Meal::Dinner)).await.unwrap();
+    assert!(first.complete);
+    assert_eq!(first.products.len(), MAX_FOODS);
+    assert_eq!(data_requests(&server).await.len(), 16);
+    let second = yazio.recent_foods(Some(Meal::Dinner)).await.unwrap();
+    assert_eq!(second, first);
+    assert_eq!(data_requests(&server).await.len(), 17);
+
+    // Previews and undo still resolve products with fresh reads.
+    yazio.product(Uuid::from_u128(1)).await.unwrap();
+    assert_eq!(data_requests(&server).await.len(), 18);
+}
+
+#[tokio::test]
+async fn concurrent_recent_foods_load_each_product_once() {
+    let (server, yazio) = signed_in().await;
+    let rows = json!([latest(1, 50.0, "dinner", "2026-12-17 19:00:00")]);
+    mock_get(&server, LATEST, rows).await;
+    mock_get(&server, &product_route(1), hit(1)).await;
+    let (a, b) = tokio::join!(yazio.recent_foods(None), yazio.recent_foods(None));
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(data_requests(&server).await.len(), 3);
+}
+
+#[tokio::test]
+async fn recent_foods_filter_the_meal_before_ranking_and_loading() {
+    let (server, yazio) = signed_in().await;
+    let rows = json!([
+        latest(1, 500.0, "lunch", "2026-12-17 12:00:00"),
+        latest(3, 30.0, "lunch", "2026-12-16 12:00:00"),
+        latest(1, 400.0, "lunch", "2026-12-15 12:00:00"),
+        latest(2, 42.5, "dinner", "2026-12-14 19:00:00"),
+        latest(1, 10.0, "dinner", "2026-12-13 19:00:00"),
+        latest(2, 20.0, "dinner", "2026-12-12 19:00:00"),
+    ]);
+    mock_get(&server, LATEST, rows).await;
+    for n in [1, 2, 3] {
+        mock_get(&server, &product_route(n), hit(n)).await;
+    }
+    mock_get(&server, "/products/search", json!([hit(2)])).await;
+
+    let dinner = yazio.recent_foods(Some(Meal::Dinner)).await.unwrap();
+    assert_eq!(product_ids(&dinner), [2, 1]);
+    let expected = RecentFood {
+        // Same format and values as a search result.
+        product: yazio.search("skyr").await.unwrap().remove(0),
+        last_amount: 42.5,
+        last_logged: Date::new(2026, 12, 14).unwrap(),
+        times_logged: 2,
+    };
+    assert_eq!(dinner.products[0], expected);
+    let requests = data_requests(&server).await;
+    assert!(!requests.contains(&format!("/v15{}", product_route(3))));
+
+    let all = yazio.recent_foods(None).await.unwrap();
+    assert_eq!(product_ids(&all), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn recent_foods_skip_recipes_quick_entries_and_unknown_types() {
+    let other = |kind: &str| {
+        let mut row = latest(9, 1.0, "dinner", "2026-12-17 19:00:00");
+        row["type"] = json!(kind);
+        row
+    };
+    let skipped = [
+        json!({"type": "recipe_portion", "recipe_id": RECIPE, "portion_count": 1}),
+        json!({"type": "simple_product", "name": "Cake"}),
+        json!({"type": "hologram", "date": 7}),
+        other("recipe_portion"),
+        other("hologram"),
+    ];
+    let mut mixed = skipped.to_vec();
+    mixed.push(latest(1, 50.0, "dinner", "2026-12-17 19:00:00"));
+    for (rows, expected) in [
+        (mixed, vec![1]),
+        (skipped.to_vec(), vec![]),
+        (vec![], vec![]),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, LATEST, json!(rows)).await;
+        mock_get(&server, &product_route(1), hit(1)).await;
+        let recent = yazio.recent_foods(None).await.unwrap();
+        assert!(recent.complete);
+        assert_eq!(product_ids(&recent), expected);
+        // Skipped rows never cost a request.
+        assert_eq!(data_requests(&server).await.len(), 1 + expected.len());
+    }
+}
+
+#[tokio::test]
+async fn recent_foods_skip_recipes_and_quick_entries_without_a_type() {
+    let quick = json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}});
+    for row in [eaten_recipe(1.5), eaten(quick)] {
+        for (rows, expected) in [
+            (json!([row]), vec![]),
+            (
+                json!([row, latest(1, 50.0, "dinner", "2026-12-17 19:00:00")]),
+                vec![1],
+            ),
+        ] {
+            let (server, yazio) = signed_in().await;
+            mock_get(&server, LATEST, rows).await;
+            mock_get(&server, &product_route(1), hit(1)).await;
+            let recent = yazio.recent_foods(None).await.unwrap();
+            assert!(recent.complete, "{row}");
+            assert_eq!(product_ids(&recent), expected, "{row}");
+            assert_eq!(data_requests(&server).await.len(), 1 + expected.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn recent_foods_report_unreadable_rows_unless_all_are_unreadable() {
+    let good = || latest(1, 50.0, "dinner", "2026-12-17 19:00:00");
+    let mut bad = vec![
+        json!("?"),
+        json!({"type": 7}),
+        // Without a type, a row must look like a recipe or a quick entry and not like a product.
+        eaten(json!({})),
+        eaten(json!({"recipe_id": RECIPE})),
+        eaten(json!({"name": "Cake"})),
+        eaten(json!({"product_id": "?", "name": "Skyr", "nutrients": {}})),
+        eaten(json!({"type": 7, "recipe_id": RECIPE, "portion_count": 1})),
+    ];
+    for (field, value) in [
+        ("product_id", json!("not-a-uuid")),
+        ("product_id", json!(Uuid::nil())),
+        ("amount", json!(-1)),
+        ("amount", Value::Null),
+        ("date", json!("yesterday")),
+        ("daytime", json!("brunch")),
+        ("type", Value::Null),
+    ] {
+        let mut row = good();
+        row[field] = value;
+        bad.push(row);
+    }
+    for row in bad {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, LATEST, json!([row, good()])).await;
+        mock_get(&server, &product_route(1), hit(1)).await;
+        let recent = yazio.recent_foods(None).await.unwrap();
+        assert!(!recent.complete, "{row}");
+        assert_eq!(product_ids(&recent), [1], "{row}");
+        assert_eq!(recent.products[0].times_logged, 1, "{row}");
+
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, LATEST, json!([row])).await;
+        let result = yazio.recent_foods(None).await;
+        assert_eq!(result, Err(DiaryError::InvalidResponse), "{row}");
+    }
+}
+
+#[tokio::test]
+async fn recent_foods_leave_out_failed_products_and_try_them_again_next_time() {
+    let mut malformed = hit(1);
+    malformed["nutrients"] = nutrients(370.0, 13.0, 59.0, 7.0);
+    for failure in [
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(200).set_body_json(malformed),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let rows = json!([
+            latest(1, 50.0, "dinner", "2026-12-17 19:00:00"),
+            latest(2, 50.0, "dinner", "2026-12-16 19:00:00"),
+        ]);
+        mock_get(&server, LATEST, rows).await;
+        Mock::given(path(format!("/v15{}", product_route(1))))
+            .respond_with(failure)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mock_get(&server, &product_route(1), hit(1)).await;
+        mock_get(&server, &product_route(2), hit(2)).await;
+
+        let recent = yazio.recent_foods(None).await.unwrap();
+        assert!(!recent.complete);
+        assert_eq!(product_ids(&recent), [2]);
+        assert_eq!(data_requests(&server).await.len(), 3);
+
+        let recent = yazio.recent_foods(None).await.unwrap();
+        assert!(recent.complete);
+        assert_eq!(product_ids(&recent), [1, 2]);
+        assert_eq!(data_requests(&server).await.len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn recent_foods_fail_without_a_list_or_authentication() {
+    for (status, error) in [
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (500, DiaryError::Unavailable),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(path(format!("/v15{LATEST}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        assert_eq!(yazio.recent_foods(None).await, Err(error));
+    }
+
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, LATEST, json!({"products": []})).await;
+    let result = yazio.recent_foods(None).await;
+    assert_eq!(result, Err(DiaryError::InvalidResponse));
+
+    let (server, yazio) = signed_in().await;
+    let rows = json!([latest(1, 50.0, "dinner", "2026-12-17 19:00:00")]);
+    mock_get(&server, LATEST, rows).await;
+    Mock::given(path(format!("/v15{}", product_route(1))))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let result = yazio.recent_foods(None).await;
+    assert_eq!(result, Err(DiaryError::Authentication));
 }
 
 // --- Writes ---

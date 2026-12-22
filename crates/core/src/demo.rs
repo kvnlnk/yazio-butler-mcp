@@ -7,6 +7,7 @@ use jiff::{ToSpan, civil::Date};
 use uuid::Uuid;
 
 use crate::intake::{Intake, Intakes};
+use crate::recent::{Logged, RecentFood, RecentFoods, rank};
 use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit};
 
 const fn fixture_id(n: u128) -> Uuid {
@@ -158,6 +159,32 @@ impl Diary for Demo {
         Ok(Intakes {
             complete: true,
             entries,
+        })
+    }
+
+    async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+        // New entries are appended, so on the same date the later one is newer.
+        let entries = self
+            .lock()?
+            .iter()
+            .rev()
+            .map(|entry| Logged {
+                product_id: entry.product_id,
+                amount: entry.amount,
+                meal: entry.meal,
+                at: entry.date.at(0, 0, 0, 0),
+            })
+            .collect();
+        let products = rank(entries, meal)
+            .into_iter()
+            .map(|usage| {
+                let product = self.find(usage.product_id)?.clone();
+                Ok(RecentFood::new(product, usage))
+            })
+            .collect::<Result<_, DiaryError>>()?;
+        Ok(RecentFoods {
+            complete: true,
+            products,
         })
     }
 
@@ -341,6 +368,47 @@ mod tests {
 
         let empty = demo.intakes(today().tomorrow().unwrap()).await.unwrap();
         assert!(empty.complete && empty.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recent_foods_rank_the_sample_and_follow_new_entries() {
+        let demo = Demo::new(today());
+        let ids = |recent: &RecentFoods| -> Vec<_> {
+            assert!(recent.complete);
+            recent.products.iter().map(|row| row.product.id).collect()
+        };
+        let all = demo.recent_foods(None).await.unwrap();
+        assert_eq!(ids(&all), [MILK, OATS, CHICKEN, BREAD, BANANA, SKYR]);
+
+        let dinner = demo.recent_foods(Some(Meal::Dinner)).await.unwrap();
+        assert_eq!(ids(&dinner), [CHICKEN, BREAD]);
+        let chicken = &dinner.products[0];
+        assert_eq!(chicken.product, demo.product(CHICKEN).await.unwrap());
+        assert_eq!((chicken.last_amount, chicken.times_logged), (300.0, 1));
+        assert_eq!(chicken.last_logged, today().yesterday().unwrap());
+
+        // Of two entries on one date, the one added later is the last.
+        let snacks = [
+            entry(1, SKYR, 150.0, today()),
+            entry(2, SKYR, 90.0, today()),
+        ];
+        demo.add(&snacks).await.unwrap();
+        let snack = demo.recent_foods(Some(Meal::Snack)).await.unwrap();
+        let skyr = &snack.products[0];
+        assert_eq!((skyr.last_amount, skyr.times_logged), (90.0, 3));
+    }
+
+    #[tokio::test]
+    async fn recent_foods_ignore_all_but_the_last_100_entries() {
+        let demo = Demo::new(today());
+        let tomorrow = today().tomorrow().unwrap();
+        let new: Vec<_> = (1..=100).map(|n| entry(n, EGG, 60.0, tomorrow)).collect();
+        demo.add(&new).await.unwrap();
+        let recent = demo.recent_foods(None).await.unwrap();
+        assert_eq!(recent.products.len(), 1);
+        assert_eq!(recent.products[0].times_logged, 100);
+        let breakfast = demo.recent_foods(Some(Meal::Breakfast)).await.unwrap();
+        assert_eq!(breakfast.products, []);
     }
 
     #[tokio::test]

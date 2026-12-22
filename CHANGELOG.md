@@ -5,6 +5,7 @@
 - Added local stdio tools for daily totals, food search, meal logging and undo.
 - Added a read-only `period` tool that reviews up to 31 days in one call. Its YAZIO endpoint has not been verified live. The demo diary now includes a few earlier days.
 - Added `include_entries` to `day`. It lists products, recipes and quick entries so that product entries can be repeated with `log_meal`. The recipe and quick entry formats have not been verified live.
+- Added a read-only `recent_foods` tool for meal ideas. It ranks up to 15 products from the last 100 diary entries, optionally for one meal. Its YAZIO endpoint has not been verified live.
 - The `log_meal` form now notes products already logged for the same date and meal, with their amounts. The notice never blocks the addition. If the diary cannot be read, no form is shown and nothing is written.
 - Added a synthetic diary and standalone preview for account-free testing.
 - Added opt-in live writes with form confirmation and a local SQLite operation journal.

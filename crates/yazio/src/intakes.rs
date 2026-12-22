@@ -1,11 +1,13 @@
-//! Reads every consumed item for display. One bad field never hides the rest of a row.
+//! Reads consumed items for display. In a day's list, one bad field never hides the rest of a row.
 //!
-//! The recipe and quick entry fields are known only from the public yazio-mcp client, never
-//! verified live.
+//! The recipe and quick entry fields and the list of latest items are known only from the public
+//! yazio-mcp client, never verified live.
 use std::collections::HashMap;
+use std::fmt;
 
 use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
-use butler_core::{DiaryError, Meal, Unit};
+use butler_core::recent::{Logged, MAX_ENTRIES, RecentFood, RecentFoods, Usage};
+use butler_core::{DiaryError, Meal, Nutrition, Product, Unit};
 use jiff::civil::{Date, DateTime};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -35,18 +37,73 @@ struct Details {
     nutrients: Nutrients,
 }
 
-/// Loads each record at most once, including failed loads. Can be shared across dates.
+impl Details {
+    /// Only complete details make a product that can be logged again.
+    fn into_product(self, id: Uuid) -> Option<Product> {
+        if !self.complete {
+            return None;
+        }
+        let per_100 = self.nutrients.scaled(100.0);
+        Some(Product {
+            id,
+            name: self.name?,
+            brand: self.brand,
+            unit: self.unit?,
+            per_100: Nutrition {
+                kcal: per_100.kcal?,
+                protein_g: per_100.protein_g?,
+                carbs_g: per_100.carbs_g?,
+                fat_g: per_100.fat_g?,
+            },
+        })
+    }
+}
+
+/// Details by path, including failed loads.
+#[derive(Default)]
+pub struct Cache(HashMap<String, Details>);
+
+impl Cache {
+    /// Lets the next loader try failed or incomplete records again.
+    pub fn forget_failures(&mut self) {
+        self.0.retain(|_, details| details.complete);
+    }
+}
+
+/// Hides what the user has eaten.
+impl fmt::Debug for Cache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cache").finish_non_exhaustive()
+    }
+}
+
+/// Loads each record at most once per cache, including failed loads.
 pub struct Loader<'a> {
     http: &'a Http,
-    details: HashMap<String, Details>,
+    cache: &'a mut Cache,
 }
 
 impl<'a> Loader<'a> {
-    pub fn new(http: &'a Http) -> Self {
-        Self {
-            http,
-            details: HashMap::new(),
+    pub fn new(http: &'a Http, cache: &'a mut Cache) -> Self {
+        Self { http, cache }
+    }
+
+    /// Adds product details to ranked usages. `complete` tells whether all entries were readable.
+    pub async fn recent_foods(
+        &mut self,
+        usages: Vec<Usage>,
+        mut complete: bool,
+    ) -> Result<RecentFoods, DiaryError> {
+        let mut products = Vec::with_capacity(usages.len());
+        for usage in usages {
+            let id = usage.product_id;
+            let details = self.load("products", Some(id), product).await?;
+            match details.into_product(id) {
+                Some(product) => products.push(RecentFood::new(product, usage)),
+                None => complete = false,
+            }
         }
+        Ok(RecentFoods { complete, products })
     }
 
     pub async fn intakes(&mut self, date: Date) -> Result<Intakes, DiaryError> {
@@ -124,7 +181,7 @@ impl<'a> Loader<'a> {
             return Ok(Details::default());
         };
         let path = format!("/{collection}/{id}");
-        if let Some(known) = self.details.get(&path) {
+        if let Some(known) = self.cache.0.get(&path) {
             return Ok(known.clone());
         }
         let details = match self.http.find(&path).await {
@@ -132,9 +189,34 @@ impl<'a> Loader<'a> {
             Err(DiaryError::Authentication) => return Err(DiaryError::Authentication),
             Err(_) => Details::default(),
         };
-        self.details.insert(path, details.clone());
+        self.cache.0.insert(path, details.clone());
         Ok(details)
     }
+}
+
+/// Picks the product entries from the mixed list of latest items and tells whether all rows were
+/// readable. Rows of any other type are skipped, as are recipes and quick entries without a type.
+/// If no row is readable, the format itself is probably not what we expect.
+pub fn logged_products(rows: Vec<Value>) -> Result<(Vec<Logged>, bool), DiaryError> {
+    let total = rows.len().min(MAX_ENTRIES);
+    let mut unreadable = 0;
+    let mut entries = Vec::new();
+    for row in rows.into_iter().take(MAX_ENTRIES) {
+        let mut row = Record::new(row);
+        match row.required::<String>("type").as_deref() {
+            Some("product") => match row.logged() {
+                Some(entry) => entries.push(entry),
+                None => unreadable += 1,
+            },
+            Some(_) => {}
+            None if row.is_untyped_recipe_or_quick() => {}
+            None => unreadable += 1,
+        }
+    }
+    if total > 0 && unreadable == total {
+        return Err(DiaryError::InvalidResponse);
+    }
+    Ok((entries, unreadable == 0))
 }
 
 fn product(mut record: Record) -> Details {
@@ -234,12 +316,38 @@ impl Record {
         self.require(value)
     }
 
+    fn time(&mut self) -> Option<DateTime> {
+        let at = self
+            .optional::<String>("date")
+            .and_then(|at| DateTime::strptime(DATE_TIME, &at).ok());
+        self.require(at)
+    }
+
+    /// A product entry, unless any of its fields is unusable.
+    fn logged(&mut self) -> Option<Logged> {
+        Some(Logged {
+            product_id: self.id("product_id")?,
+            amount: self.number("amount", MAX_AMOUNT)?,
+            meal: self.required("daytime")?,
+            at: self.time()?,
+        })
+    }
+
+    /// The type of recipes and quick entries is optional. Anything with a product ID is a product.
+    fn is_untyped_recipe_or_quick(&mut self) -> bool {
+        let absent = |key| self.value.get(key).is_none_or(Value::is_null);
+        if !absent("type") || !absent("product_id") {
+            return false;
+        }
+        let has_nutrients = self.value.get("nutrients").is_some_and(Value::is_object);
+        let recipe =
+            self.id("recipe_id").is_some() && self.number("portion_count", MAX_AMOUNT).is_some();
+        recipe || (has_nutrients && self.name().is_some())
+    }
+
     /// A meal belongs to a date, so without the expected date it is unknown.
     fn meal(&mut self, date: Date) -> Option<Meal> {
-        let on_date = self
-            .optional::<String>("date")
-            .and_then(|at| DateTime::strptime(DATE_TIME, &at).ok())
-            .filter(|at| at.date() == date);
+        let on_date = self.time().filter(|at| at.date() == date);
         let meal = self.required("daytime");
         self.require(on_date).and(meal)
     }

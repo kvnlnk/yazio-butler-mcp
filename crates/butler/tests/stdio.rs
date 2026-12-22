@@ -213,7 +213,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             .await;
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if read_only { 3 } else { 5 });
+        assert_eq!(tools.len(), if read_only { 4 } else { 6 });
         assert!(list.to_string().len() < 12000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
@@ -284,6 +284,46 @@ async fn period_reviews_a_demo_week_read_only() {
     assert_eq!(review["summary"]["logged_days"], 3);
     assert_eq!(review["summary"]["protein_goal_days"], 1);
     assert!(review["summary"]["average"]["kcal"].is_f64());
+}
+
+#[tokio::test]
+async fn recent_foods_suggest_demo_dinners_read_only() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "recent_foods");
+    let tool = tool.unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("last 100 entries only"), "{tool}");
+
+    let reply = c.call("recent_foods", json!({"meal":"dinner"})).await;
+    let recent = &reply["result"]["structuredContent"];
+    assert_eq!(recent["complete"], true, "{reply}");
+    let products = recent["products"].as_array().unwrap();
+    assert_eq!(products.len(), 2);
+    // A find_food product with three more fields.
+    let found = c.call("find_food", json!({"query":"chicken"})).await;
+    let mut expected = found["result"]["structuredContent"]["products"][0].clone();
+    expected["last_amount"] = json!(300.0);
+    expected["last_logged"] = json!(today.yesterday().unwrap());
+    expected["times_logged"] = json!(1);
+    assert_eq!(products[0], expected);
+
+    let reply = c.call("recent_foods", json!({})).await;
+    let products = &reply["result"]["structuredContent"]["products"];
+    assert_eq!(products.as_array().unwrap().len(), 6, "{reply}");
+    assert_eq!(products[0]["times_logged"], 2);
+
+    for args in [json!({"meal":"brunch"}), json!({"limit":5})] {
+        let reply = c.call("recent_foods", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -409,7 +449,7 @@ async fn assert_starts_read_only(mut cmd: Command) {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["day", "find_food", "period"]);
+    assert_eq!(names, ["day", "find_food", "period", "recent_foods"]);
     // Closes stdin, which ends the session.
     let output = timeout(Duration::from_secs(5), c.child.wait_with_output())
         .await

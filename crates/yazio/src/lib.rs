@@ -12,16 +12,22 @@ mod wire;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use butler_core::{Day, DayTotals, Diary, DiaryError, Entry, Product, intake::Intakes};
+use butler_core::{
+    Day, DayTotals, Diary, DiaryError, Entry, Meal, Product,
+    intake::Intakes,
+    recent::{MAX_ENTRIES, RecentFoods, rank},
+};
 use jiff::civil::Date;
 use reqwest::Method;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use http::{Credentials, Http};
-use intakes::Loader;
+use intakes::{Cache, Loader};
 
 const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
+const LATEST_ITEMS: &str = "/user/consumed-items/latest";
 const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
 
 /// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
@@ -40,6 +46,8 @@ pub struct Yazio {
     http: Http,
     country: String,
     locale: String,
+    /// Only for recent foods. Writes and undo always read products again.
+    recent_products: Mutex<Cache>,
 }
 
 impl Yazio {
@@ -87,6 +95,7 @@ impl Yazio {
             http: Http::new(base_url, credentials)?,
             country,
             locale,
+            recent_products: Mutex::default(),
         })
     }
 }
@@ -140,7 +149,23 @@ impl Diary for Yazio {
 
     /// Loads each product or recipe once per call and keeps nothing afterwards.
     async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
-        Loader::new(&self.http).intakes(date).await
+        Loader::new(&self.http, &mut Cache::default())
+            .intakes(date)
+            .await
+    }
+
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live. Product
+    /// details are kept for later calls of this method, and nothing else reads them.
+    async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+        let query = [("limit", MAX_ENTRIES.to_string())];
+        let rows = self.http.get(LATEST_ITEMS, &query).await?;
+        let (entries, complete) = intakes::logged_products(rows)?;
+        // Held while loading, so concurrent calls request each product once.
+        let mut cache = self.recent_products.lock().await;
+        cache.forget_failures();
+        Loader::new(&self.http, &mut cache)
+            .recent_foods(rank(entries, meal), complete)
+            .await
     }
 
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
