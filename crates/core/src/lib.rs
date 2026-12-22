@@ -46,11 +46,13 @@ pub struct Entry {
     pub product_id: Uuid,
     pub amount: f64,
     pub meal: Meal,
+    #[schemars(with = "String", extend("format" = "date"))]
     pub date: Date,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Day {
+    #[schemars(with = "String", extend("format" = "date"))]
     pub date: Date,
     pub consumed: Nutrition,
     pub goal: Option<Nutrition>,

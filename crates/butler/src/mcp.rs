@@ -36,6 +36,7 @@ pub struct Butler {
 #[serde(deny_unknown_fields)]
 struct DayQuery {
     /// Local YYYY-MM-DD. Defaults to today.
+    #[schemars(with = "Option<String>", extend("format" = "date"))]
     date: Option<Date>,
     /// Also list each food.
     #[serde(default)]
@@ -45,8 +46,10 @@ struct DayQuery {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PeriodQuery {
+    #[schemars(with = "String", extend("format" = "date"))]
     start: Date,
     /// Today at the latest.
+    #[schemars(with = "String", extend("format" = "date"))]
     end: Date,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -65,6 +68,7 @@ struct RecentQuery {
 struct LogMeal {
     /// Fresh UUID per intent. Reuse unchanged on retries.
     request_id: Uuid,
+    #[schemars(with = "Option<String>", extend("format" = "date"))]
     date: Option<Date>,
     meal: Meal,
     #[schemars(length(min = 1, max = 12))]
@@ -129,7 +133,7 @@ enum Failure {
 }
 
 fn local_date(now: Timestamp, zone: &TimeZone) -> Date {
-    now.to_zoned(zone.clone()).date()
+    now.to_zoned_datetime(zone.clone()).date()
 }
 
 fn respond(value: Result<impl Serialize, Failure>) -> CallToolResult {

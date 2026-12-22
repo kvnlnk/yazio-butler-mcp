@@ -259,6 +259,12 @@ async fn period_reviews_a_demo_week_read_only() {
     let start = today.checked_sub(6.days()).unwrap();
     let reply = c.call("period", json!({"start":start,"end":today})).await;
     let review = &reply["result"]["structuredContent"];
+    assert_eq!(review["start"], start.to_string(), "{reply}");
+    assert_eq!(review["end"], today.to_string(), "{reply}");
+    for (day, offset) in review["days"].as_array().unwrap().iter().zip(0_i64..) {
+        let date = start.checked_add(offset.days()).unwrap();
+        assert_eq!(day["date"], date.to_string(), "{reply}");
+    }
     let statuses: Vec<_> = review["days"]
         .as_array()
         .unwrap()
@@ -308,7 +314,7 @@ async fn recent_foods_suggest_demo_dinners_read_only() {
     let found = c.call("find_food", json!({"query":"chicken"})).await;
     let mut expected = found["result"]["structuredContent"]["products"][0].clone();
     expected["last_amount"] = json!(300.0);
-    expected["last_logged"] = json!(today.yesterday().unwrap());
+    expected["last_logged"] = json!(today.yesterday().unwrap().to_string());
     expected["times_logged"] = json!(1);
     assert_eq!(products[0], expected);
 
@@ -347,8 +353,86 @@ async fn period_uses_the_configured_timezone_and_rejects_invalid_ranges() {
         let error = &reply["result"]["structuredContent"];
         assert_eq!(error["code"], "INVALID_PERIOD", "{reply}");
     }
-    for args in [json!({}), json!({"start":earlier}), json!({"end":earlier})] {
+    for args in [
+        json!({}),
+        json!({"start":earlier}),
+        json!({"end":earlier}),
+        json!({"start":null,"end":earlier}),
+        json!({"start":earlier,"end":null}),
+        json!({"start":"2023-02-29","end":"2023-03-01"}),
+        json!({"start":"2024-02-29","end":"01.03.2024"}),
+    ] {
         let reply = west.call("period", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_schemas_describe_dates_as_iso_strings() {
+    let mut c = Client::start(false, false).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let schema = |name: &str, kind: &str| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        tool[kind].clone()
+    };
+    let required = |schema: &Value, field: &str| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|fields| fields.contains(&json!(field)))
+    };
+    let assert_required_date = |schema: &Value, field: &str| {
+        let date = &schema["properties"][field];
+        assert_eq!(date["type"], "string", "{field}: {schema}");
+        assert_eq!(date["format"], "date", "{field}: {schema}");
+        assert!(required(schema, field), "{field}: {schema}");
+    };
+    for name in ["day", "log_meal"] {
+        let input = schema(name, "inputSchema");
+        let date = &input["properties"]["date"];
+        assert_eq!(date["type"], json!(["string", "null"]), "{input}");
+        assert_eq!(date["format"], "date", "{input}");
+        assert!(!required(&input, "date"), "{input}");
+    }
+    let output = schema("day", "outputSchema");
+    assert_eq!(
+        output["properties"]["date"],
+        json!({"type":"string","format":"date"})
+    );
+    assert!(required(&output, "date"), "{output}");
+
+    for kind in ["inputSchema", "outputSchema"] {
+        let period = schema("period", kind);
+        for field in ["start", "end"] {
+            assert_required_date(&period, field);
+        }
+    }
+    let period = schema("period", "outputSchema");
+    assert_required_date(&period["$defs"]["PeriodDay"], "date");
+    let recent = schema("recent_foods", "outputSchema");
+    assert_required_date(&recent["$defs"]["RecentFood"], "last_logged");
+}
+
+#[tokio::test]
+async fn dates_round_trip_as_iso_strings_and_reject_other_formats() {
+    let mut c = Client::start(false, true).await;
+    let reply = c.call("day", json!({"date":"2024-02-29"})).await;
+    assert_eq!(
+        reply["result"]["structuredContent"]["date"], "2024-02-29",
+        "{reply}"
+    );
+    let reply = c.call("day", json!({"date":null})).await;
+    assert!(
+        reply["result"]["structuredContent"]["date"].is_string(),
+        "{reply}"
+    );
+    for date in ["2023-02-29", "29.02.2024"] {
+        let reply = c.call("day", json!({"date":date})).await;
         assert!(
             reply.get("error").is_some() || reply["result"]["isError"] == true,
             "{reply}"

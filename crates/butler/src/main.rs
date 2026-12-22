@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let zone = TimeZone::get(&setting("BUTLER_TIMEZONE", "Europe/Berlin"))
         .map_err(|_| "Invalid BUTLER_TIMEZONE")?;
-    let today = Timestamp::now().to_zoned(zone.clone()).date();
+    let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
     let Command::Serve {
         demo,
         read_only,

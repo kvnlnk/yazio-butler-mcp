@@ -36,6 +36,7 @@ pub struct RecentFood {
     pub product: Product,
     /// In unit.
     pub last_amount: f64,
+    #[schemars(with = "String", extend("format" = "date"))]
     pub last_logged: Date,
     pub times_logged: usize,
 }

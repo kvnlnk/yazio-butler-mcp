@@ -16,6 +16,6 @@ serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
-schemars = { version = "1", features = ["uuid1", "jiff02"] }
+schemars = { version = "1", features = ["uuid1"] }
 [dev-dependencies]
 tokio.workspace = true

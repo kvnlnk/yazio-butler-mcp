@@ -31,6 +31,7 @@ pub enum DayStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct PeriodDay {
+    #[schemars(with = "String", extend("format" = "date"))]
     pub date: Date,
     pub status: DayStatus,
     pub consumed: Option<Nutrition>,
@@ -49,7 +50,9 @@ pub struct PeriodSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct Period {
+    #[schemars(with = "String", extend("format" = "date"))]
     pub start: Date,
+    #[schemars(with = "String", extend("format" = "date"))]
     pub end: Date,
     pub days: Vec<PeriodDay>,
     /// Goal on the end date, applied to every day. It is not historical.
