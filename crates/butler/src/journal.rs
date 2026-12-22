@@ -11,8 +11,7 @@ use std::{
     time::Duration,
 };
 
-use butler_core::{Diary, DiaryError, Entry, Meal};
-use jiff::civil::Date;
+use butler_core::{Diary, DiaryError, Entry, Item, Meal};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -75,28 +74,52 @@ pub fn file_name(username: &str) -> String {
     format!("{hash}.sqlite3")
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Unchanged since version 1.
 /// `settled`: the write was definitively refused.
 /// `undo`: 0 = not requested, 1 = started, 2 = finished.
-/// `seen`: the diary listed the entry at least once.
-const SCHEMA: &str = "
+const REQUESTS: &str = "
     CREATE TABLE requests (
         id TEXT PRIMARY KEY,
         settled INTEGER NOT NULL DEFAULT 0,
         undo INTEGER NOT NULL DEFAULT 0
-    ) STRICT;
+    ) STRICT;";
+/// `food_id` and `quantity`: product and base units, or recipe and portions.
+/// `name` to `fat_g`: quick entries only, with the name as sent. Nothing writes them yet, but they
+/// need no further upgrade.
+/// `seen`: the diary listed the entry at least once.
+const ENTRIES: &str = "
     CREATE TABLE entries (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL REFERENCES requests(id),
         position INTEGER NOT NULL,
-        product_id TEXT NOT NULL,
-        amount REAL NOT NULL,
+        kind TEXT NOT NULL,
+        food_id TEXT,
+        quantity REAL,
+        name TEXT,
+        kcal REAL,
+        protein_g REAL,
+        carbs_g REAL,
+        fat_g REAL,
         meal TEXT NOT NULL,
         date TEXT NOT NULL,
         seen INTEGER NOT NULL DEFAULT 0,
-        UNIQUE (request_id, position)
-    ) STRICT;
-    PRAGMA user_version = 1;";
+        UNIQUE (request_id, position),
+        CHECK (CASE
+            WHEN kind IN ('product', 'recipe') THEN
+                food_id IS NOT NULL AND quantity IS NOT NULL
+                AND coalesce(name, kcal, protein_g, carbs_g, fat_g) IS NULL
+            WHEN kind = 'quick' THEN
+                name IS NOT NULL AND kcal IS NOT NULL AND coalesce(food_id, quantity) IS NULL
+            ELSE 0
+        END)
+    ) STRICT;";
+/// Version 1 knew products only.
+const COPY_VERSION_1: &str = "
+    INSERT INTO entries (id, request_id, position, kind, food_id, quantity, meal, date, seen)
+        SELECT id, request_id, position, 'product', product_id, amount, meal, date, seen
+        FROM entries_v1;
+    DROP TABLE entries_v1;";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Undo {
@@ -140,7 +163,8 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Opens or creates the journal. The parent directory must exist.
+    /// Opens, upgrades or creates the journal. The parent directory must exist. If an upgrade
+    /// fails, the file keeps its previous version.
     pub fn open(path: &Path) -> Result<Self, JournalError> {
         // SQLite gives its temporary rollback file the same permissions as the database.
         let mut options = OpenOptions::new();
@@ -159,11 +183,25 @@ impl Journal {
         db.busy_timeout(Duration::from_secs(5))?;
         // A reservation must survive power loss before the diary is contacted.
         db.execute_batch("PRAGMA synchronous = EXTRA; PRAGMA foreign_keys = ON;")?;
+        // The version is read under the write lock, so only one process ever upgrades the file.
+        // Returning early rolls everything back.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(SCHEMA)?,
+        let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+        match version {
+            0 => {
+                tx.execute_batch(REQUESTS)?;
+                tx.execute_batch(ENTRIES)?;
+            }
+            1 => {
+                tx.execute_batch("ALTER TABLE entries RENAME TO entries_v1")?;
+                tx.execute_batch(ENTRIES)?;
+                tx.execute_batch(COPY_VERSION_1)?;
+            }
             SCHEMA_VERSION => {}
             _ => return Err(JournalError::Storage),
+        }
+        if version != SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
         Ok(Self { db: Mutex::new(db) })
@@ -180,10 +218,17 @@ impl Journal {
         entries: &[Entry],
     ) -> Result<Receipt, JournalError> {
         let ids: HashSet<_> = entries.iter().map(|e| e.id).collect();
-        let valid_amounts = entries
-            .iter()
-            .all(|e| e.amount.is_finite() && e.amount > 0.0);
-        if entries.is_empty() || ids.len() != entries.len() || !valid_amounts {
+        let valid_items = entries.iter().all(|e| match e.item {
+            Item::Product {
+                amount: quantity, ..
+            }
+            | Item::Recipe {
+                portions: quantity, ..
+            } => quantity.is_finite() && quantity > 0.0,
+            // Not writable yet.
+            Item::Quick { .. } => false,
+        });
+        if entries.is_empty() || ids.len() != entries.len() || !valid_items {
             return Err(JournalError::InvalidRequest);
         }
 
@@ -194,6 +239,7 @@ impl Journal {
                 result,
                 Err(DiaryError::Authentication
                     | DiaryError::NotFound
+                    | DiaryError::RecipeNotFound
                     | DiaryError::Rejected
                     | DiaryError::RejectedStatus(_))
             ) {
@@ -302,7 +348,7 @@ impl Journal {
     fn reserve(&self, request_id: Uuid, entries: &[Entry]) -> Result<bool, JournalError> {
         self.transact(|tx| {
             if let Some(known) = find(tx, request_id)? {
-                return if payload(&known.entries) == payload(entries) {
+                return if same_content(&known.entries, entries) {
                     Ok(false)
                 } else {
                     Err(JournalError::Conflict)
@@ -313,16 +359,25 @@ impl Journal {
                 [request_id.to_string()],
             )?;
             let mut insert = tx.prepare(
-                "INSERT INTO entries (id, request_id, position, product_id, amount, meal, date)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO entries (id, request_id, position, kind, food_id, quantity,
+                                      name, kcal, protein_g, carbs_g, fat_g, meal, date)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT (id) DO NOTHING",
             )?;
             for (position, entry) in (0_i64..).zip(entries) {
+                let item = Columns::from(&entry.item);
                 let inserted = insert.execute(params![
                     entry.id.to_string(),
                     request_id.to_string(),
                     position,
-                    entry.product_id.to_string(),
-                    entry.amount,
+                    item.kind,
+                    item.food_id,
+                    item.quantity,
+                    item.name,
+                    item.kcal,
+                    item.protein_g,
+                    item.carbs_g,
+                    item.fat_g,
                     meal_name(entry.meal),
                     entry.date.to_string(),
                 ])?;
@@ -396,19 +451,36 @@ fn find(tx: &Transaction, request_id: Uuid) -> Result<Option<Record>, JournalErr
         seen: HashSet::new(),
     };
     let mut query = tx.prepare(
-        "SELECT id, product_id, amount, meal, date, seen FROM entries
-         WHERE request_id = ?1 ORDER BY position",
+        "SELECT id, meal, date, seen, kind, food_id, quantity,
+                name, kcal, protein_g, carbs_g, fat_g
+         FROM entries WHERE request_id = ?1 ORDER BY position",
     )?;
     let mut rows = query.query([&id])?;
     while let Some(row) = rows.next()? {
         let entry = Entry {
             id: parse(row.get(0)?)?,
-            product_id: parse(row.get(1)?)?,
-            amount: row.get(2)?,
-            meal: parse_meal(&row.get::<_, String>(3)?)?,
-            date: parse(row.get(4)?)?,
+            item: match row.get::<_, String>(4)?.as_str() {
+                "product" => Item::Product {
+                    product_id: parse(row.get(5)?)?,
+                    amount: row.get(6)?,
+                },
+                "recipe" => Item::Recipe {
+                    recipe_id: parse(row.get(5)?)?,
+                    portions: row.get(6)?,
+                },
+                "quick" => Item::Quick {
+                    name: row.get(7)?,
+                    kcal: row.get(8)?,
+                    protein_g: row.get(9)?,
+                    carbs_g: row.get(10)?,
+                    fat_g: row.get(11)?,
+                },
+                _ => return Err(JournalError::Storage),
+            },
+            meal: parse_meal(&row.get::<_, String>(1)?)?,
+            date: parse(row.get(2)?)?,
         };
-        if row.get(5)? {
+        if row.get(3)? {
             record.seen.insert(entry.id);
         }
         record.entries.push(entry);
@@ -436,42 +508,106 @@ fn parse_meal(name: &str) -> Result<Meal, JournalError> {
         .ok_or(JournalError::Storage)
 }
 
-/// The entries' content without IDs, in an order that does not depend on the caller.
-fn payload(entries: &[Entry]) -> Vec<(Uuid, u64, &'static str, Date)> {
-    let mut payload: Vec<_> = entries
-        .iter()
-        .map(|e| (e.product_id, e.amount.to_bits(), meal_name(e.meal), e.date))
-        .collect();
-    payload.sort_unstable();
-    payload
+/// An item as stored in the entries table.
+#[derive(Default)]
+struct Columns<'a> {
+    kind: &'static str,
+    food_id: Option<String>,
+    quantity: Option<f64>,
+    name: Option<&'a str>,
+    kcal: Option<f64>,
+    protein_g: Option<f64>,
+    carbs_g: Option<f64>,
+    fat_g: Option<f64>,
 }
 
-/// Reads which of `own` entries are in the diary right now, matched by ID.
+impl<'a> From<&'a Item> for Columns<'a> {
+    fn from(item: &'a Item) -> Self {
+        match item {
+            Item::Product { product_id, amount } => Self {
+                kind: "product",
+                food_id: Some(product_id.to_string()),
+                quantity: Some(*amount),
+                ..Self::default()
+            },
+            Item::Recipe {
+                recipe_id,
+                portions,
+            } => Self {
+                kind: "recipe",
+                food_id: Some(recipe_id.to_string()),
+                quantity: Some(*portions),
+                ..Self::default()
+            },
+            Item::Quick {
+                name,
+                kcal,
+                protein_g,
+                carbs_g,
+                fat_g,
+            } => Self {
+                kind: "quick",
+                name: Some(name),
+                kcal: Some(*kcal),
+                protein_g: *protein_g,
+                carbs_g: *carbs_g,
+                fat_g: *fat_g,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// Compares entries without their IDs and order.
+fn same_content(known: &[Entry], asked: &[Entry]) -> bool {
+    let mut rest: Vec<_> = known.iter().collect();
+    let all_known = asked.iter().all(|e| {
+        let twin = rest
+            .iter()
+            .position(|k| (&k.item, k.meal, k.date) == (&e.item, e.meal, e.date));
+        twin.map(|i| rest.swap_remove(i)).is_some()
+    });
+    all_known && rest.is_empty()
+}
+
+/// Reads which of `own` entries are in the diary right now, matched by ID. Fails if any of them
+/// could be there without being readable.
 async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, DiaryError> {
     let ids = ids_of(own);
     let dates: BTreeSet<_> = own.iter().map(|e| e.date).collect();
     let mut found = Vec::new();
     for date in dates {
-        found.extend(
-            diary
-                .entries(date)
-                .await?
-                .into_iter()
-                .filter(|e| ids.contains(&e.id)),
-        );
+        let listed = diary.entries(date).await?;
+        listed.verify(own.iter().filter(|e| e.date == date))?;
+        found.extend(listed.rows.into_iter().filter(|e| ids.contains(&e.id)));
     }
     Ok(found)
 }
 
-/// Amounts may lose their last digits in the diary's number format.
 fn unchanged(own: &Entry, now: &Entry) -> bool {
-    let same_amount = (own.amount - now.amount).abs() <= own.amount * 1e-9;
-    same_amount
-        && *own
-            == Entry {
-                amount: own.amount,
-                ..now.clone()
-            }
+    // Quantities may lose their last digits in the diary's number format.
+    let close = |own: f64, now: f64| (own - now).abs() <= own * 1e-9;
+    let same_item = match (&own.item, &now.item) {
+        (
+            Item::Product { product_id, amount },
+            Item::Product {
+                product_id: id,
+                amount: now,
+            },
+        ) => product_id == id && close(*amount, *now),
+        (
+            Item::Recipe {
+                recipe_id,
+                portions,
+            },
+            Item::Recipe {
+                recipe_id: id,
+                portions: now,
+            },
+        ) => recipe_id == id && close(*portions, *now),
+        (own, now) => own == now,
+    };
+    same_item && (own.id, own.meal, own.date) == (now.id, now.meal, now.date)
 }
 
 fn ids_of(entries: &[Entry]) -> HashSet<Uuid> {

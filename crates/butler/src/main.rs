@@ -5,7 +5,7 @@ mod mcp;
 use butler_core::{
     Diary, Meal, Unit,
     demo::Demo,
-    preview::{self, Portion},
+    preview::{self, Portion, ProductPortion},
 };
 use butler_yazio::Yazio;
 use clap::{Parser, Subcommand};
@@ -124,11 +124,11 @@ async fn main() -> Result<()> {
             .into_iter()
             .next()
             .ok_or("Missing demo product")?;
-        let item = Portion {
+        let item = Portion::Product(ProductPortion {
             product_id: skyr.id,
             amount: 150.,
             unit: Unit::G,
-        };
+        });
         let items = preview::prepare(&diary, today, Meal::Snack, &[item]).await?;
         println!(
             "YAZIO Butler · Offline demo\n\nBreakfast: {:.0} kcal · {:.1} g protein\n\nAdd these items?\n{}\n\nPreview only. Try 'yazio-butler serve --demo' in your MCP client to confirm or undo.",

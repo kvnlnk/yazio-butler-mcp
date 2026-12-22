@@ -51,8 +51,9 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Call `saved_foods` with each `kind`. Confirm that all four list endpoints answer and that empty lists are complete. Compare names, items and quantities with the app.
 - [ ] Confirm that `amount` in saved meals and favorites is in the product's base unit, also for an item saved as a serving. Check that the nutrients of a quick item in a saved meal cover the whole item.
 - [ ] Confirm that `kind: recipes` lists only the user's own recipes and that `per_portion` matches the app.
-- [ ] Log the products of a saved meal and undo them. Check that the saved meal itself is unchanged.
+- [ ] Log the products and recipes of a saved meal and undo them. Check that the saved meal itself is unchanged.
 - [ ] Compare the `recipe_id` of a recipe in `day` with the one in `saved_foods`.
+- [ ] Confirm that the consumed items always include all three lists, even when empty. Without them, recipes cannot be logged or undone.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
 
 ### Writing
@@ -64,6 +65,12 @@ A checked item has passed on that one account, except for the client items, whic
 - [x] Replay the identical request ID. Confirm the count stays unchanged. Stop if the IDs or quantities differ.
 - [x] Approve an undo and check that `day` returns to its earlier values.
 - [x] Make an unrelated entry in the app. Approve undo and verify that the unrelated entry remains.
+- [ ] Log a recipe with a fractional number of portions. Check that YAZIO accepts the format, that the receipt is `applied` and that the app shows the same recipe, portions, date and meal.
+- [ ] Log a product and a recipe together. Check that both are `applied` after one form, that a replay changes nothing and that one undo removes both.
+- [ ] Log a recipe that is already in the meal and check its duplicate notice.
+- [ ] Change the portions of a logged recipe in the app. Check that undo refuses to remove anything.
+- [ ] Log an own recipe and one that is not your own, if `day` lists such a recipe.
+- [ ] Update a journal of the previous format after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
 
 ### Clients
 

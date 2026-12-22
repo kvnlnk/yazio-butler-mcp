@@ -7,7 +7,7 @@ use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, Period, PeriodError, review};
 use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
 use butler_core::saved::{MAX_SAVED, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
-use butler_core::{Diary, DiaryError, Entry, Meal, Nutrition, Unit};
+use butler_core::{Diary, DiaryError, Entries, Entry, Item, Meal, Nutrition, Unit};
 use jiff::civil::Date;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -28,10 +28,23 @@ fn date() -> Date {
 fn entry(id: u128) -> Entry {
     Entry {
         id: Uuid::from_u128(id),
-        product_id: PRODUCT,
-        amount: 150.0,
+        item: product_item(150.0),
         meal: Meal::Lunch,
         date: date(),
+    }
+}
+
+fn product_item(amount: f64) -> Item {
+    Item::Product {
+        product_id: PRODUCT,
+        amount,
+    }
+}
+
+fn recipe_item(portions: f64) -> Item {
+    Item::Recipe {
+        recipe_id: RECIPE,
+        portions,
     }
 }
 
@@ -355,7 +368,8 @@ async fn read_succeeds_with_the_renewed_token() {
         .expect(1)
         .mount(&server)
         .await;
-    assert_eq!(client(&server).entries(date()).await, Ok(vec![]));
+    let entries = client(&server).entries(date()).await.unwrap();
+    assert_eq!(entries.rows, []);
 }
 
 // --- Reads ---
@@ -878,25 +892,134 @@ async fn search_skips_bad_hits_unless_all_are_bad() {
 }
 
 #[tokio::test]
-async fn entries_returns_products_only() {
+async fn entries_returns_products_and_recipes() {
     let (server, yazio) = signed_in().await;
+    let portions = Uuid::from_u128(0x21);
     let body = json!({
         "products": [{
             "id": ENTRY, "product_id": PRODUCT, "date": "2026-12-17 12:30:00",
             "daytime": "snack", "amount": 42.5, "serving": null, "serving_quantity": null,
         }],
-        "recipe_portions": [{"id": "r"}],
+        "recipe_portions": [{"id": "r"}, {
+            "id": portions, "recipe_id": RECIPE, "date": "2026-12-17 00:00:00",
+            "daytime": "dinner", "portion_count": 1.5,
+        }],
         "simple_products": [{"id": "s"}],
     });
     mock_get(&server, "/user/consumed-items", body).await;
-    let expected = Entry {
-        id: ENTRY,
-        product_id: PRODUCT,
-        amount: 42.5,
-        meal: Meal::Snack,
+    let row = |id, item, meal| Entry {
+        id,
+        item,
+        meal,
         date: date(),
     };
-    assert_eq!(yazio.entries(date()).await, Ok(vec![expected]));
+    let expected = Entries {
+        rows: vec![
+            row(ENTRY, product_item(42.5), Meal::Snack),
+            row(portions, recipe_item(1.5), Meal::Dinner),
+        ],
+        other_ids: vec![],
+        complete: true,
+    };
+    assert_eq!(yazio.entries(date()).await, Ok(expected));
+}
+
+/// Someone else's unreadable row blocks nothing, but an own one is never taken for absent.
+#[tokio::test]
+async fn unreadable_recipes_and_quick_entries_are_listed_by_id() {
+    let mut own = entry(ENTRY.as_u128());
+    let foreign = [entry(1), entry(2)];
+    let quick = eaten(json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}}));
+    let changed = |field: &str, value: Value| {
+        let mut row = eaten_recipe(1.5);
+        row[field] = value;
+        items(json!([]), json!([row]), json!([]))
+    };
+    for body in [
+        changed("date", json!("2026-12-18 00:00:00")),
+        changed("date", json!("yesterday")),
+        changed("daytime", json!("brunch")),
+        changed("portion_count", json!(-1)),
+        changed("portion_count", json!("1")),
+        changed("portion_count", Value::Null),
+        changed("recipe_id", json!("not-a-uuid")),
+        items(json!([]), json!([{"id": ENTRY}]), json!([])),
+        items(json!([]), json!([]), json!([quick])),
+        items(json!([]), json!([]), json!([{"id": ENTRY}])),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, "/user/consumed-items", body.clone()).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        assert_eq!(entries.rows, [], "{body}");
+        assert_eq!(entries.other_ids, [ENTRY], "{body}");
+        assert!(entries.complete);
+        assert_eq!(entries.verify(&foreign), Ok(()));
+        for item in [product_item(150.0), recipe_item(1.5)] {
+            own.item = item;
+            let error = Err(DiaryError::InvalidResponse);
+            assert_eq!(entries.verify([&own]), error, "{body}");
+        }
+    }
+
+    // Rows without a usable ID belong to nobody known.
+    let rows = json!(["?", null, {}, {"id": null}, {"id": 7}]);
+    let (server, yazio) = signed_in().await;
+    let body = items(json!([]), rows.clone(), rows);
+    mock_get(&server, "/user/consumed-items", body).await;
+    let entries = yazio.entries(date()).await.unwrap();
+    assert!(entries.rows.is_empty() && entries.other_ids.is_empty() && entries.complete);
+}
+
+#[tokio::test]
+async fn a_missing_recipe_or_quick_list_is_incomplete_but_products_stay_readable() {
+    let complete = items(json!([eaten_product(1.0)]), json!([]), json!([]));
+    for key in ["recipe_portions", "simple_products"] {
+        for value in [None, Some(Value::Null), Some(json!({"0": {}}))] {
+            let mut body = complete.clone();
+            match value {
+                Some(value) => body[key] = value,
+                None => assert!(body.as_object_mut().unwrap().remove(key).is_some()),
+            }
+            let (server, yazio) = signed_in().await;
+            mock_get(&server, "/user/consumed-items", body).await;
+            let entries = yazio.entries(date()).await.unwrap();
+            assert!(!entries.complete, "{key}");
+            assert_eq!(entries.rows.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn recipe_keeps_its_nutrients_per_portion() {
+    let (server, yazio) = signed_in().await;
+    let route = format!("/recipes/{RECIPE}");
+    mock_get(&server, &route, recipe()).await;
+    let chili = yazio.recipe(RECIPE).await.unwrap();
+    assert_eq!((chili.id, chili.name.as_str()), (RECIPE, "Chili"));
+    let expected = Nutrition {
+        kcal: 400.0,
+        protein_g: 30.0,
+        carbs_g: 40.0,
+        fat_g: 10.0,
+    };
+    assert_eq!(chili.per_portion, expected);
+
+    let (_server, yazio) = signed_in().await;
+    assert_eq!(yazio.recipe(RECIPE).await, Err(DiaryError::RecipeNotFound));
+    for (field, value) in [
+        ("name", json!("  ")),
+        ("name", Value::Null),
+        ("nutrients", nutrients(-1.0, 0.0, 0.0, 0.0)),
+        // A preview without all values would be wrong.
+        ("nutrients", json!({"energy.energy": 400.0})),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let mut body = recipe();
+        body[field] = value;
+        mock_get(&server, &route, body).await;
+        let error = Err(DiaryError::InvalidResponse);
+        assert_eq!(yazio.recipe(RECIPE).await, error, "{field}");
+    }
 }
 
 #[tokio::test]
@@ -2138,6 +2261,38 @@ async fn add_sends_one_batch() {
 }
 
 #[tokio::test]
+async fn a_mixed_meal_is_one_batch_that_reads_back_unchanged() {
+    let (server, yazio) = signed_in().await;
+    let mut meal = [entry(1), entry(2), entry(3)];
+    meal[1].item = recipe_item(0.01);
+    meal[2].item = recipe_item(100.0);
+    let portions = |id: u128, count: f64| {
+        json!({
+            "id": Uuid::from_u128(id), "recipe_id": RECIPE, "date": "2026-12-17 00:00:00",
+            "daytime": "lunch", "portion_count": count,
+        })
+    };
+    let body = json!({
+        "products": [{
+            "id": Uuid::from_u128(1), "product_id": PRODUCT, "date": "2026-12-17 00:00:00",
+            "daytime": "lunch", "amount": 150.0, "serving": null, "serving_quantity": null,
+        }],
+        "recipe_portions": [portions(2, 0.01), portions(3, 100.0)],
+        "simple_products": [],
+    });
+    Mock::given(method("POST"))
+        .and(path("/v15/user/consumed-items"))
+        .and(body_json(&body))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_get(&server, "/user/consumed-items", body).await;
+    yazio.add(&meal).await.unwrap();
+    assert_eq!(yazio.entries(date()).await.unwrap().rows, meal);
+}
+
+#[tokio::test]
 async fn remove_sends_one_batch() {
     let (server, yazio) = signed_in().await;
     let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
@@ -2157,17 +2312,41 @@ async fn invalid_input_never_reaches_the_network() {
     let yazio = client(&server);
 
     for amount in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
-        let entries = [Entry { amount, ..entry(1) }];
-        assert_eq!(
-            yazio.add(&entries).await,
-            Err(DiaryError::Rejected),
-            "{amount}"
-        );
+        for item in [product_item(amount), recipe_item(amount)] {
+            let entries = [Entry { item, ..entry(1) }];
+            assert_eq!(
+                yazio.add(&entries).await,
+                Err(DiaryError::Rejected),
+                "{amount}"
+            );
+        }
     }
+    // One item that cannot be sent holds back the whole meal.
+    for item in [
+        recipe_item(100.01),
+        Item::Recipe {
+            recipe_id: Uuid::nil(),
+            portions: 1.0,
+        },
+        Item::Quick {
+            name: "Cake".into(),
+            kcal: 250.0,
+            protein_g: None,
+            carbs_g: None,
+            fat_g: None,
+        },
+    ] {
+        let entries = [entry(1), Entry { item, ..entry(2) }];
+        assert_eq!(yazio.add(&entries).await, Err(DiaryError::Rejected));
+    }
+    assert_eq!(yazio.recipe(Uuid::nil()).await, Err(DiaryError::Rejected));
     let too_many: Vec<_> = (1..=MAX_BATCH as u128 + 1).map(entry).collect();
     let ids: Vec<_> = too_many.iter().map(|entry| entry.id).collect();
     let no_product = Entry {
-        product_id: Uuid::nil(),
+        item: Item::Product {
+            product_id: Uuid::nil(),
+            amount: 150.0,
+        },
         ..entry(1)
     };
     for entries in [

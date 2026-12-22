@@ -42,14 +42,69 @@ pub struct Product {
     pub per_100: Nutrition,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recipe {
+    pub id: Uuid,
+    pub name: String,
+    pub per_portion: Nutrition,
+}
+
+/// What was eaten, and how much of it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Product {
+        product_id: Uuid,
+        amount: f64,
+    },
+    Recipe {
+        recipe_id: Uuid,
+        portions: f64,
+    },
+    /// Not writable yet. Every [`Diary`] and the write journal refuse to add it.
+    Quick {
+        name: String,
+        kcal: f64,
+        protein_g: Option<f64>,
+        carbs_g: Option<f64>,
+        fat_g: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub id: Uuid,
-    pub product_id: Uuid,
-    pub amount: f64,
+    pub item: Item,
     pub meal: Meal,
-    #[schemars(with = "String", extend("format" = "date"))]
     pub date: Date,
+}
+
+/// One date's rows, as far as they can be compared with own entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entries {
+    /// Products and recipes.
+    pub rows: Vec<Entry>,
+    /// IDs of all other listed rows: quick entries and rows that could not be read.
+    pub other_ids: Vec<Uuid>,
+    /// False if the diary left out the recipes or quick entries, so that some rows may be hidden.
+    pub complete: bool,
+}
+
+impl Entries {
+    /// Fails if `own` entries of this date could be listed without being among the `rows`. Such an
+    /// entry must never count as absent. Unreadable rows of others are fine.
+    pub fn verify<'a>(&self, own: impl IntoIterator<Item = &'a Entry>) -> Result<(), DiaryError> {
+        let hidden = own.into_iter().any(|entry| {
+            let is_product = matches!(entry.item, Item::Product { .. });
+            self.other_ids.contains(&entry.id)
+                || (!self.complete
+                    && !is_product
+                    && !self.rows.iter().any(|row| row.id == entry.id))
+        });
+        if hidden {
+            return Err(DiaryError::InvalidResponse);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -86,6 +141,8 @@ pub enum DiaryError {
     InvalidResponse,
     #[error("product not found")]
     NotFound,
+    #[error("recipe not found")]
+    RecipeNotFound,
     #[error("request rejected")]
     Rejected,
     /// The server refused the request with this HTTP client error status.
@@ -102,7 +159,10 @@ pub trait Diary: Send + Sync {
     async fn weighings(&self, start: Date, end: Date) -> Result<Vec<Weighing>, DiaryError>;
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError>;
     async fn product(&self, id: Uuid) -> Result<Product, DiaryError>;
-    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError>;
+    async fn recipe(&self, id: Uuid) -> Result<Recipe, DiaryError>;
+    /// Rows for writes and undo. Unreadable products fail the whole call, other unreadable rows are
+    /// only listed by ID. Use [`Entries::verify`] before concluding that an own entry is absent.
+    async fn entries(&self, date: Date) -> Result<Entries, DiaryError>;
     /// Every kind of row with its details, for display only. Unreadable details leave a row
     /// incomplete, while authentication errors fail the whole call.
     async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError>;
@@ -128,3 +188,55 @@ pub mod period;
 pub mod preview;
 pub mod recent;
 pub mod saved;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_entries_that_may_be_hidden_are_never_absent() {
+        let entry = |id, item| Entry {
+            id: Uuid::from_u128(id),
+            item,
+            meal: Meal::Lunch,
+            date: Date::MIN,
+        };
+        let product = entry(
+            1,
+            Item::Product {
+                product_id: Uuid::from_u128(10),
+                amount: 1.0,
+            },
+        );
+        let recipe = entry(
+            2,
+            Item::Recipe {
+                recipe_id: Uuid::from_u128(20),
+                portions: 1.0,
+            },
+        );
+        let own = [product.clone(), recipe.clone()];
+        let listed = |rows: &[&Entry], other_ids: &[u128], complete| Entries {
+            rows: rows.iter().copied().cloned().collect(),
+            other_ids: other_ids.iter().copied().map(Uuid::from_u128).collect(),
+            complete,
+        };
+        let hidden = Err(DiaryError::InvalidResponse);
+        for (entries, expected) in [
+            (listed(&[], &[], true), Ok(())),
+            (listed(&[&product, &recipe], &[], true), Ok(())),
+            // Rows of others never matter.
+            (listed(&[], &[3, 4], true), Ok(())),
+            // An own ID can also show up as a row of another kind.
+            (listed(&[&recipe], &[1], true), hidden),
+            (listed(&[&product], &[3, 2], true), hidden),
+            (listed(&[&product, &recipe], &[2], true), hidden),
+            // Without the list of recipes, only a visible recipe is certain.
+            (listed(&[&product], &[], false), hidden),
+            (listed(&[&recipe], &[], false), Ok(())),
+        ] {
+            assert_eq!(entries.verify(&own), expected, "{entries:?}");
+        }
+        assert_eq!(listed(&[], &[], false).verify([&product]), Ok(()));
+    }
+}

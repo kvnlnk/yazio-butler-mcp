@@ -1,9 +1,9 @@
-//! Readable diary rows for display. Unlike [`Entry`], a row can be a recipe or a quick entry and
-//! can lack details, so writes and undo never use it.
+//! Readable diary rows for display. Unlike an [`Entry`](crate::Entry), a row can lack details, so
+//! writes and undo never use it.
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{Entry, Meal, Nutrition, Product, Unit};
+use crate::{Meal, Nutrition, Product, Recipe, Unit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -95,14 +95,6 @@ impl Intake {
         }
     }
 
-    /// A complete product row.
-    pub fn from_product(entry: &Entry, product: &Product) -> Self {
-        Self {
-            meal: Some(entry.meal),
-            ..Self::of_product(product, entry.amount)
-        }
-    }
-
     /// An amount of a product that belongs to no diary meal.
     pub fn of_product(product: &Product, amount: f64) -> Self {
         Self {
@@ -113,6 +105,17 @@ impl Intake {
             amount: Some(amount),
             nutrients: Nutrients::from(product.per_100).scaled(amount / 100.0),
             ..Self::new(IntakeKind::Product)
+        }
+    }
+
+    /// Portions of a recipe that belong to no diary meal.
+    pub fn of_recipe(recipe: &Recipe, portions: f64) -> Self {
+        Self {
+            name: Some(recipe.name.clone()),
+            recipe_id: Some(recipe.id),
+            portions: Some(portions),
+            nutrients: Nutrients::from(recipe.per_portion).scaled(portions),
+            ..Self::new(IntakeKind::Recipe)
         }
     }
 }
