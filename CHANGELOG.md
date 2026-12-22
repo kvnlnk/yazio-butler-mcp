@@ -5,6 +5,7 @@
 - Added local stdio tools for daily totals, food search, meal logging and undo.
 - Added a read-only `period` tool that reviews up to 31 days in one call. Its YAZIO endpoint has not been verified live. The demo diary now includes a few earlier days.
 - Added `include_entries` to `day`. It lists products, recipes and quick entries so that product entries can be repeated with `log_meal`. The recipe and quick entry formats have not been verified live.
+- The `log_meal` form now notes products already logged for the same date and meal, with their amounts. The notice never blocks the addition. If the diary cannot be read, no form is shown and nothing is written.
 - Added a synthetic diary and standalone preview for account-free testing.
 - Added opt-in live writes with form confirmation and a local SQLite operation journal.
 - Added live setup with only a YAZIO email and password for binaries built with `scripts/build-live.py`. A custom OAuth client remains optional. Login has worked on one account.

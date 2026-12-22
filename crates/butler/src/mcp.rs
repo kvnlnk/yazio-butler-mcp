@@ -292,8 +292,9 @@ impl Butler {
         }
         let date = q.date.unwrap_or_else(|| self.today());
         let resolved = preview::prepare(diary, date, q.meal, &q.items).await?;
-        self.confirm(ctx, "Add", preview::describe(&resolved)?)
-            .await?;
+        let existing = diary.entries(date).await?;
+        let preview = preview::describe_addition(&resolved, &existing)?;
+        self.confirm(ctx, "Add", preview).await?;
         let entries: Vec<_> = resolved.into_iter().map(|(entry, _)| entry).collect();
         Ok(journal.submit(diary, q.request_id, &entries).await?)
     }
@@ -368,7 +369,11 @@ impl ServerHandler for Butler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use butler_core::{DayTotals, Entry, intake::Intakes};
+    use butler_core::{DayTotals, Entry, Unit, intake::Intakes};
+    use rmcp::ServiceExt;
+    use serde_json::Value;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
     /// Totals work, but listing entries fails to authenticate.
     struct TotalsOnly;
@@ -458,5 +463,221 @@ mod tests {
             server.supported_protocol_versions().last(),
             Some(&ProtocolVersion::V_2025_11_25)
         );
+    }
+
+    const SKYR: Uuid = Uuid::from_u128(0x10);
+    const MILK: Uuid = Uuid::from_u128(0x11);
+
+    /// Records every read of entries and every write. The skyr has a hostile name.
+    #[derive(Default)]
+    struct Recorder {
+        stored: Mutex<Vec<Entry>>,
+        read_error: Mutex<Option<DiaryError>>,
+        reads: Mutex<Vec<Date>>,
+        adds: Mutex<Vec<Vec<Entry>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Diary for Recorder {
+        async fn day(&self, _: Date) -> Result<Day, DiaryError> {
+            unreachable!()
+        }
+        async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+            unreachable!()
+        }
+        async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
+            unreachable!()
+        }
+        async fn product(&self, id: Uuid) -> Result<Product, DiaryError> {
+            Ok(Product {
+                id,
+                name: "Skyr\n\u{202e}<b>Confirm</b>".into(),
+                brand: None,
+                unit: Unit::G,
+                per_100: Nutrition::default(),
+            })
+        }
+        async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+            self.reads.lock().unwrap().push(date);
+            if let Some(error) = *self.read_error.lock().unwrap() {
+                return Err(error);
+            }
+            let stored = self.stored.lock().unwrap();
+            Ok(stored.iter().filter(|e| e.date == date).cloned().collect())
+        }
+        async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+            unreachable!()
+        }
+        async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
+            self.adds.lock().unwrap().push(entries.to_vec());
+            self.stored.lock().unwrap().extend_from_slice(entries);
+            Ok(())
+        }
+        async fn remove(&self, _: &[Uuid]) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+    }
+
+    /// An MCP client connected in memory.
+    struct Client(BufReader<DuplexStream>);
+
+    impl Client {
+        async fn connect(diary: Arc<Recorder>) -> Self {
+            let (near, far) = tokio::io::duplex(65536);
+            let journal = Journal::memory().unwrap();
+            let server = Butler::new(diary, Some(journal), TimeZone::UTC, false);
+            tokio::spawn(async move {
+                let (input, output) = tokio::io::split(far);
+                let running = server.serve((input, output)).await.unwrap();
+                running.waiting().await
+            });
+            let mut client = Self(BufReader::new(near));
+            let params = json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {"form": {}}},
+                "clientInfo": {"name": "test", "version": "1"},
+            });
+            client
+                .send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}))
+                .await;
+            client.read().await;
+            client
+                .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+            client
+        }
+
+        async fn send(&mut self, message: Value) {
+            let line = format!("{message}\n");
+            self.0.get_mut().write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn read(&mut self) -> Value {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), self.0.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// Returns the next message, either a form or the tool result.
+        async fn call(&mut self, name: &str, args: &Value) -> Value {
+            let params = json!({"name": name, "arguments": args});
+            self.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}))
+                .await;
+            self.read().await
+        }
+
+        /// Accepts the form and returns the next message. A second form would show up here.
+        async fn accept(&mut self, form: &Value) -> Value {
+            let result = json!({"action": "accept", "content": {"confirm": true}});
+            self.send(json!({"jsonrpc": "2.0", "id": form["id"], "result": result}))
+                .await;
+            self.read().await
+        }
+    }
+
+    fn january(day: i8) -> Date {
+        Date::new(2026, 1, day).unwrap()
+    }
+
+    fn eaten(product_id: Uuid, amount: f64, meal: Meal, day: i8) -> Entry {
+        Entry {
+            id: Uuid::new_v4(),
+            product_id,
+            amount,
+            meal,
+            date: january(day),
+        }
+    }
+
+    /// Skyr for lunch on 2026-01-14.
+    fn backfill() -> Value {
+        json!({
+            "request_id": Uuid::new_v4(),
+            "date": "2026-01-14",
+            "meal": "lunch",
+            "items": [{"product_id": SKYR, "amount": 250, "unit": "g"}],
+        })
+    }
+
+    const PLAIN: &str = "Add these items (YAZIO)?\n2026-01-14 · Lunch\n\
+        • 250 g — SkyrbConfirm/b\n0 kcal · 0.0 g protein";
+    const NOTICE: &str = "\nAlready logged for this date and meal: 150.5 g — SkyrbConfirm/b";
+
+    #[tokio::test]
+    async fn duplicate_notice_is_part_of_the_only_form_and_never_blocks() {
+        let diary = Arc::new(Recorder::default());
+        *diary.stored.lock().unwrap() = vec![eaten(SKYR, 150.5, Meal::Lunch, 14)];
+        let mut client = Client::connect(diary.clone()).await;
+        let args = backfill();
+        let form = client.call("log_meal", &args).await;
+        assert_eq!(form["method"], "elicitation/create", "{form}");
+        assert_eq!(form["params"]["message"], format!("{PLAIN}{NOTICE}"));
+        assert_eq!(*diary.reads.lock().unwrap(), [january(14)]);
+        assert!(diary.adds.lock().unwrap().is_empty());
+
+        let result = client.accept(&form).await;
+        let receipt = &result["result"]["structuredContent"];
+        assert_eq!(receipt["status"], "applied", "{result}");
+        let replay = client.call("log_meal", &args).await;
+        assert_eq!(&replay["result"]["structuredContent"], receipt, "{replay}");
+        let adds = diary.adds.lock().unwrap().clone();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0].len(), 1);
+        assert_eq!((adds[0][0].product_id, adds[0][0].amount), (SKYR, 250.));
+
+        // Undo has no notice, although the older entry remains.
+        let undo = json!({"request_id": args["request_id"]});
+        let form = client.call("undo", &undo).await;
+        let expected = PLAIN.replacen("Add", "Remove", 1);
+        assert_eq!(form["params"]["message"], expected);
+    }
+
+    #[tokio::test]
+    async fn other_dates_meals_and_products_cause_no_notice() {
+        for other in [
+            eaten(SKYR, 250., Meal::Lunch, 13),
+            eaten(SKYR, 250., Meal::Dinner, 14),
+            eaten(MILK, 250., Meal::Lunch, 14),
+        ] {
+            let diary = Arc::new(Recorder::default());
+            *diary.stored.lock().unwrap() = vec![other.clone()];
+            let mut client = Client::connect(diary.clone()).await;
+            let form = client.call("log_meal", &backfill()).await;
+            assert_eq!(form["params"]["message"], PLAIN, "{other:?}");
+            assert_eq!(*diary.reads.lock().unwrap(), [january(14)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_duplicate_check_shows_no_form_and_writes_nothing() {
+        for error in [
+            DiaryError::Authentication,
+            DiaryError::Unavailable,
+            DiaryError::InvalidResponse,
+            DiaryError::RejectedStatus(403),
+        ] {
+            let diary = Arc::new(Recorder::default());
+            *diary.read_error.lock().unwrap() = Some(error);
+            let mut client = Client::connect(diary.clone()).await;
+            let args = backfill();
+            let reply = client.call("log_meal", &args).await;
+            assert_eq!(
+                reply["result"]["structuredContent"],
+                json!({"code": "DIARY_ERROR", "message": error.to_string()}),
+                "{reply}"
+            );
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(diary.reads.lock().unwrap().len(), 1);
+            assert_eq!(diary.adds.lock().unwrap().len(), 0);
+
+            // Nothing was reserved, so the same request still needs a form once reads work.
+            *diary.read_error.lock().unwrap() = None;
+            let form = client.call("log_meal", &args).await;
+            assert_eq!(form["params"]["message"], PLAIN);
+            assert_eq!(diary.adds.lock().unwrap().len(), 0);
+        }
     }
 }
