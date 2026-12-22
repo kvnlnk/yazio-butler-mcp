@@ -60,7 +60,7 @@ Each item in `products` has the fields of a `find_food` product and three more.
 
 Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
 
-The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. Only this tool uses the stored details. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
 
 ## Example meal
 
@@ -85,6 +85,22 @@ Already logged for this date and meal: 200 ml — Milk 1.5%
 ```
 
 The notice never blocks the addition. It ignores recipes and quick entries, and it reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. Replays and undo have no notice.
+
+## Errors
+
+Failed calls return a `code` and usually a `message`. Uncertain writes return a [receipt status](#receipts) instead.
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_CONFIRMED` | The form was declined, expired or could not be answered. This attempt changed nothing. |
+| `FORM_REQUIRED` | The client does not support form elicitation. This attempt changed nothing. |
+| `DIARY_ERROR` | The diary or a product could not be read. From `log_meal` or `undo`, this attempt changed nothing. |
+| `INVALID_MEAL` | Use 1 to 12 items, the product's base unit and an amount from 0.01 to 10000. |
+| `INVALID_PERIOD` | See [Period review](#period-review). |
+| `INVALID_QUERY` | The search text is empty or longer than 256 bytes. |
+| `JOURNAL_ERROR` | The message gives the reason, such as an unknown or reused request ID or an entry changed in the app. If it says that the outcome may be unknown, inspect the diary before any further change. |
+
+An error on a repeated request says nothing about the original attempt. Never use a new `request_id` to get around an error or an uncertain result.
 
 ## Receipts
 

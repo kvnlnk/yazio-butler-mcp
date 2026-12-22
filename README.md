@@ -15,7 +15,7 @@ Ask Hermes to log a snack, check your daily totals or undo an entry. YAZIO Butle
 
 **Try it offline.** The demo needs no account. Live support uses the unofficial YAZIO v15 API and is still experimental. The HTTP adapter has been tested with synthetic responses. [Live verification](https://github.com/kvnlnk/yazio-butler-mcp/issues/1) and [Hermes verification](https://github.com/kvnlnk/yazio-butler-mcp/issues/2) are open.
 
-[Quick start](#quick-start) · [Hermes setup](docs/hermes.md) · [Tool reference](docs/tools.md) · [Privacy](SECURITY.md) · [Roadmap](https://github.com/kvnlnk/yazio-butler-mcp/milestones)
+[Quick start](#quick-start) · [Hermes setup](docs/hermes.md) · [Claude Code setup](docs/claude-code.md) · [Tool reference](docs/tools.md) · [Privacy](SECURITY.md) · [Roadmap](https://github.com/kvnlnk/yazio-butler-mcp/milestones)
 
 ## Quick start
 
