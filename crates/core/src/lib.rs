@@ -4,6 +4,7 @@ use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use exercise::Exercises;
 use intake::Intakes;
 use recent::RecentFoods;
 
@@ -104,6 +105,8 @@ pub trait Diary: Send + Sync {
     /// Every kind of row with its details, for display only. Unreadable details leave a row
     /// incomplete, while authentication errors fail the whole call.
     async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError>;
+    /// Training of every kind, plus the activity if there is any.
+    async fn exercises(&self, date: Date) -> Result<Exercises, DiaryError>;
     /// Products of the latest entries, ordered by [`recent::rank`]. Unreadable entries and
     /// products are left out, while authentication errors fail the whole call.
     async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError>;
@@ -111,6 +114,7 @@ pub trait Diary: Send + Sync {
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
 }
 pub mod demo;
+pub mod exercise;
 pub mod intake;
 pub mod period;
 pub mod preview;

@@ -4,7 +4,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `day` | Optional `date` and `include_entries` (default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). |
+| `day` | Optional `date`, `include_entries` and `include_exercises` (both default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). With `include_exercises`, also training and activity. See [Day exercises](#day-exercises). |
 | `period` | Required `start` and `end`, both inclusive. Optional `include_weight` (default false) | One entry per date plus a summary. At most 31 days, ending today or earlier. With `include_weight`, also the weight. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
@@ -29,6 +29,21 @@ Unknown fields are omitted. `entries_complete` is false if a required detail cou
 Never add up entries to get daily totals. `consumed` comes from the diary itself.
 
 To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
+
+## Day exercises
+
+`day` with `include_exercises: true` adds `exercises`. Without the flag the result does not contain it and nothing about exercise is requested. Both flags can be combined.
+
+| Field | Meaning |
+| --- | --- |
+| `trainings` | One item per training with `name`, `minutes` and `kcal`. Regular trainings come first, then custom ones. Empty if there are none. |
+| `activity` | `steps` and `kcal` of the day's activity. Either can be absent. Null if no activity is recorded, which is not an error. |
+
+`minutes` is the duration exactly as YAZIO returns it. That the unit is minutes is an assumption, because only the format for writing is documented by the public client.
+
+Exercise calories never change `consumed`, `goal` or `remaining`, and they must not be added or subtracted afterwards. It is open whether YAZIO's goal already includes them, so they could be counted twice. It is also open whether the activity calories include the trainings.
+
+The flag costs one more request, not counting logins and token renewals. If the exercises cannot be read, a list is missing, a training has no name or a value is negative, the call returns `DIARY_ERROR`. The same applies to a duration above 1440, which would not fit into a day in minutes. Totals remain available without the flag. Exercises have only been tested with synthetic data and [never read live](live.md#reading).
 
 ## Period review
 

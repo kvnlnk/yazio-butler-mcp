@@ -1,6 +1,6 @@
 ---
 name: yazio-butler
-description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, product search, meal ideas from recent foods, confirmed meal logging and undo.
+description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, training and steps, product search, meal ideas from recent foods, confirmed meal logging and undo.
 ---
 
 # Diary workflow
@@ -35,6 +35,13 @@ The rules above apply to every step. For relative dates such as yesterday, call 
 2. Report change_kg, rounded to one decimal, with the dates of the first and last entries and the number of measured days. If it is null, say that there are too few measured days for a change.
 3. Only describe what was measured. A few measurements are not a trend, so say so instead of naming one. Never forecast weight or claim that calories caused a change.
 4. Give no medical assessment. Never call a weight or a change healthy, unhealthy, good or bad.
+
+**Training and steps**
+
+1. If the user asks about training, steps or activity, call day once with include_exercises. Never set it otherwise.
+2. Never offset exercise calories against consumed, goal or remaining, not even if asked how much more can be eaten. The goal may already include them. Report them separately and say so.
+3. The unit of minutes is an assumption. If a duration looks implausible, say that it is unverified.
+4. If activity is null or steps is absent, say that it is not available, not that it is zero. Never add activity calories to training calories, because they may overlap.
 
 **Repeat a meal**
 

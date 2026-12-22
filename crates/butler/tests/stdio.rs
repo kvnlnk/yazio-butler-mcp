@@ -135,6 +135,48 @@ async fn day_lists_entries_only_on_request() {
     assert_eq!(json!(on), absent);
 }
 
+#[tokio::test]
+async fn day_adds_demo_exercises_only_on_request_and_never_offsets_them() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    let ago = |days: i64| today.checked_sub(days.days()).unwrap();
+    let both = json!({
+        "trainings": [
+            {"name":"Cycling","minutes":30.0,"kcal":240.0},
+            {"name":"Gardening","minutes":45.0,"kcal":180.0},
+        ],
+        "activity": {"steps":6500,"kcal":210.0},
+    });
+    let no_activity = json!({
+        "trainings": [{"name":"Running","minutes":40.0,"kcal":420.0}],
+        "activity": null,
+    });
+    let nothing = json!({"trainings":[],"activity":null});
+    for (date, expected) in [(today, both), (ago(1), no_activity), (ago(2), nothing)] {
+        let mut day = async |mut args: Value| {
+            args["date"] = json!(date);
+            c.call("day", args).await["result"]["structuredContent"].clone()
+        };
+        let plain = day(json!({})).await;
+        assert!(plain.get("exercises").is_none(), "{plain}");
+        assert_eq!(day(json!({"include_exercises":false})).await, plain);
+        let entries = day(json!({"include_entries":true})).await;
+
+        // Everything else, above all consumed, goal and remaining, stays the same.
+        for (args, unchanged) in [
+            (json!({"include_exercises":true}), plain),
+            (
+                json!({"include_exercises":true,"include_entries":true}),
+                entries,
+            ),
+        ] {
+            let mut on = day(args).await;
+            let exercises = on.as_object_mut().unwrap().remove("exercises");
+            assert_eq!(exercises.as_ref(), Some(&expected));
+            assert_eq!(on, unchanged);
+        }
+    }
+}
+
 /// Accepts the one expected confirmation and returns the final reply.
 async fn accept(c: &mut Client, prompt: Value) -> Value {
     assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
@@ -214,7 +256,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), if read_only { 4 } else { 6 });
-        assert!(list.to_string().len() < 12000);
+        assert!(list.to_string().len() < 20000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
         }
@@ -452,6 +494,16 @@ async fn tool_schemas_describe_dates_as_iso_strings() {
         json!({"type":"string","format":"date"})
     );
     assert!(required(&output, "date"), "{output}");
+
+    assert!(output["properties"]["exercises"].is_object(), "{output}");
+    assert!(!required(&output, "exercises"), "{output}");
+    let minutes = &output["$defs"]["Exercise"]["properties"]["minutes"]["description"];
+    assert!(minutes.as_str().unwrap().contains("unverified"), "{output}");
+    let input = schema("day", "inputSchema");
+    let include_exercises = &input["properties"]["include_exercises"];
+    assert_eq!(include_exercises["type"], "boolean", "{input}");
+    assert_eq!(include_exercises["default"], false, "{input}");
+    assert!(!required(&input, "include_exercises"), "{input}");
 
     for kind in ["inputSchema", "outputSchema"] {
         let period = schema("period", kind);

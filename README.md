@@ -58,7 +58,7 @@ The demo resets whenever the server restarts.
 
 | Tool | What it does |
 | --- | --- |
-| `day` | Returns daily totals, goals, remaining calories and macros, plus water when available. Lists the logged foods on request. |
+| `day` | Returns daily totals, goals, remaining calories and macros, plus water when available. Lists the logged foods, or training and steps, on request. |
 | `period` | Reviews up to 31 days with a status per day and averages over the logged days. Adds weight measurements on request. |
 | `find_food` | Finds up to five products with brand, ID and nutrients per 100 g or 100 ml. |
 | `recent_foods` | Suggests up to 15 products from the last 100 diary entries, optionally for one meal. |

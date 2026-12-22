@@ -1,6 +1,7 @@
 //! Exercises the adapter against a local mock server; nothing here reaches YAZIO.
 use std::time::Duration;
 
+use butler_core::exercise::{Activity, Exercise, Exercises};
 use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, Period, PeriodError, review};
 use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
@@ -614,6 +615,156 @@ async fn unreadable_weight_fails_the_whole_period() {
         let (result, _) = review_weight(ResponseTemplate::new(status)).await;
         assert_eq!(result, Err(PeriodError::Diary(error)));
     }
+}
+
+const EXERCISES: &str = "/user/exercises";
+
+fn exercises_body() -> Value {
+    json!({
+        "training": [{"id": ENTRY, "name": "Cycling", "duration": 30, "energy": 240.5}],
+        "custom_training": [{"id": ENTRY, "name": " Gardening ", "duration": 45, "energy": 180}],
+        "activity": {"steps": 6500, "energy": 210.5},
+    })
+}
+
+/// Reads the exercises of 2026-12-17 and checks that this takes one request.
+async fn read_exercises(body: &Value) -> Result<Exercises, DiaryError> {
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v15{EXERCISES}")))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let result = yazio.exercises(date()).await;
+    assert_eq!(
+        data_requests(&server).await,
+        [format!("/v15{EXERCISES}")],
+        "{body}"
+    );
+    result
+}
+
+#[tokio::test]
+async fn exercises_list_both_kinds_and_the_activity() {
+    let training = |name: &str, minutes, kcal| Exercise {
+        name: name.into(),
+        minutes,
+        kcal,
+    };
+    let expected = Exercises {
+        trainings: vec![
+            training("Cycling", 30.0, 240.5),
+            training("Gardening", 45.0, 180.0),
+        ],
+        activity: Some(Activity {
+            steps: Some(6500),
+            kcal: Some(210.5),
+        }),
+    };
+    assert_eq!(read_exercises(&exercises_body()).await, Ok(expected));
+}
+
+#[tokio::test]
+async fn exercises_allow_empty_lists_and_missing_activity() {
+    let empty = json!({"training": [], "custom_training": []});
+    let with_activity = |activity: Value| {
+        let mut body = empty.clone();
+        body["activity"] = activity;
+        body
+    };
+    let steps_only = Activity {
+        steps: Some(12),
+        kcal: None,
+    };
+    let kcal_only = Activity {
+        steps: None,
+        kcal: Some(3.0),
+    };
+    for (body, activity) in [
+        (empty.clone(), None),
+        (with_activity(Value::Null), None),
+        (with_activity(json!({})), None),
+        (with_activity(json!({"steps": 12})), Some(steps_only)),
+        (
+            with_activity(json!({"steps": null, "energy": 3})),
+            Some(kcal_only),
+        ),
+    ] {
+        let expected = Exercises {
+            trainings: vec![],
+            activity,
+        };
+        assert_eq!(read_exercises(&body).await, Ok(expected), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn exercises_reject_malformed_responses() {
+    let mut bodies = vec![json!([]), json!({})];
+    for (pointer, value) in [
+        ("/training", Value::Null),
+        ("/custom_training", json!("none")),
+        ("/training/0/name", json!("  ")),
+        ("/custom_training/0/name", Value::Null),
+        ("/training/0/duration", json!(-1)),
+        ("/training/0/duration", json!("30")),
+        // Longer than a day, so probably not minutes.
+        ("/custom_training/0/duration", json!(1441)),
+        ("/custom_training/0/energy", json!(-1)),
+        ("/training/0/energy", Value::Null),
+        ("/activity", json!("none")),
+        ("/activity/steps", json!(-1)),
+        ("/activity/energy", json!(-1)),
+    ] {
+        let mut body = exercises_body();
+        *body.pointer_mut(pointer).unwrap() = value;
+        bodies.push(body);
+    }
+    // A missing list could hide trainings.
+    for list in ["training", "custom_training"] {
+        let mut body = exercises_body();
+        body.as_object_mut().unwrap().remove(list);
+        bodies.push(body);
+    }
+    for body in bodies {
+        let result = read_exercises(&body).await;
+        assert_eq!(result, Err(DiaryError::InvalidResponse), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_exercises_are_an_error() {
+    for (status, error) in [
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (500, DiaryError::Unavailable),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(path(format!("/v15{EXERCISES}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        assert_eq!(yazio.exercises(date()).await, Err(error));
+    }
+}
+
+/// The server reads `day`, `intakes` and `exercises` one after the other.
+#[tokio::test]
+async fn exercises_add_one_request_and_leave_day_and_intakes_unchanged() {
+    let (server, yazio) = signed_in().await;
+    mock_get(&server, "/user/widgets/daily-summary", summary()).await;
+    mock_get(&server, "/user/consumed-items", no_items()).await;
+    mock_get(&server, EXERCISES, exercises_body()).await;
+    let before = yazio.day(date()).await.unwrap();
+    yazio.intakes(date()).await.unwrap();
+    let without = data_requests(&server).await;
+    assert_eq!(without.len(), 2);
+    assert!(!without.contains(&format!("/v15{EXERCISES}")));
+
+    yazio.exercises(date()).await.unwrap();
+    assert_eq!(data_requests(&server).await.len(), 3);
+    assert_eq!(yazio.day(date()).await, Ok(before));
 }
 
 #[tokio::test]
@@ -1389,6 +1540,7 @@ async fn invalid_input_never_reaches_the_network() {
     }
     assert_eq!(yazio.product(Uuid::nil()).await, Err(DiaryError::Rejected));
     assert_eq!(yazio.day(Date::MIN).await, Err(DiaryError::Rejected));
+    assert_eq!(yazio.exercises(Date::MIN).await, Err(DiaryError::Rejected));
 
     // Empty batches are a no-op.
     yazio.add(&[]).await.unwrap();
