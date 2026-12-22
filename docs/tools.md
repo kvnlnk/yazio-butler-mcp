@@ -28,7 +28,7 @@ Unknown fields are omitted. `entries_complete` is false if a required detail cou
 
 Never add up entries to get daily totals. `consumed` comes from the diary itself.
 
-To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. The live format of recipes and quick entries is [not verified yet](live.md#checklist).
+To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
 
 ## Period review
 
@@ -40,11 +40,13 @@ Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
 | `missing` | A past date without a record. `consumed` is null. |
 | `in_progress` | Today in `BUTLER_TIMEZONE`. `consumed` is null until there is a record. |
 
-`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`.
+`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`. A null `average` does not mean that nothing was logged, because today can still have a `consumed` value.
 
 `protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
 
-A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO.
+
+On one account, a week of live results [matched individual `day` reads](live.md#follow-up-test). A full week has not been compared with the app. It is also open whether `kcal_goal` includes activity.
 
 ## Recent foods
 
@@ -60,7 +62,9 @@ Each item in `products` has the fields of a `find_food` product and three more.
 
 Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
 
-The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. Only this tool uses the stored details. `log_meal` and `undo` always read products again. The live endpoint behind this tool is [not verified yet](live.md#checklist).
+The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again.
+
+On one account, sampled live results [matched `day`](live.md#follow-up-test). The order of the underlying list, the limit of 100 and the counts have not been checked independently.
 
 ## Example meal
 
@@ -85,6 +89,22 @@ Already logged for this date and meal: 200 ml — Milk 1.5%
 ```
 
 The notice never blocks the addition. It ignores recipes and quick entries, and it reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. Replays and undo have no notice.
+
+## Errors
+
+Failed calls return a `code` and usually a `message`. Uncertain writes return a [receipt status](#receipts) instead.
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_CONFIRMED` | The form was declined, expired or could not be answered. This attempt changed nothing. |
+| `FORM_REQUIRED` | The client does not support form elicitation. This attempt changed nothing. |
+| `DIARY_ERROR` | The diary or a product could not be read. From `log_meal` or `undo`, this attempt changed nothing. |
+| `INVALID_MEAL` | Use 1 to 12 items, the product's base unit and an amount from 0.01 to 10000. |
+| `INVALID_PERIOD` | See [Period review](#period-review). |
+| `INVALID_QUERY` | The search text is empty or longer than 256 bytes. |
+| `JOURNAL_ERROR` | The message gives the reason, such as an unknown or reused request ID or an entry changed in the app. If it says that the outcome may be unknown, inspect the diary before any further change. |
+
+An error on a repeated request says nothing about the original attempt. Never use a new `request_id` to get around an error or an uncertain result.
 
 ## Receipts
 
