@@ -60,7 +60,7 @@ pub enum Item {
         recipe_id: Uuid,
         portions: f64,
     },
-    /// Not writable yet. Every [`Diary`] and the write journal refuse to add it.
+    /// Writable only if [`quick::is_valid`]. A macro that is not given is unknown, not zero.
     Quick {
         name: String,
         kcal: f64,
@@ -81,12 +81,13 @@ pub struct Entry {
 /// One date's rows, as far as they can be compared with own entries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entries {
-    /// Products and recipes.
+    /// Names and values are exactly as listed, so a quick entry of others may be invalid to write.
     pub rows: Vec<Entry>,
-    /// IDs of all other listed rows: quick entries and rows that could not be read.
+    /// IDs of listed rows that could not be read.
     pub other_ids: Vec<Uuid>,
-    /// IDs of those recipes among the `rows` whose time of day is not the one [`Diary::add`] sends.
-    /// An own entry among them was changed. For rows of others the time means nothing.
+    /// IDs of those recipes and quick entries among the `rows` whose time of day is not the one
+    /// [`Diary::add`] sends. An own entry among them was changed. For rows of others the time means
+    /// nothing.
     pub retimed_ids: Vec<Uuid>,
     /// False if the diary left out the recipes or quick entries, so that some rows may be hidden.
     pub complete: bool,
@@ -189,6 +190,7 @@ pub mod exercise;
 pub mod intake;
 pub mod period;
 pub mod preview;
+pub mod quick;
 pub mod recent;
 pub mod saved;
 

@@ -94,14 +94,13 @@ async fn other_kinds_portions_or_counts_conflict() {
 }
 
 #[tokio::test]
-async fn invalid_portions_and_quick_entries_never_reach_the_diary() {
+async fn invalid_portions_never_reach_the_diary() {
     let (journal, diary) = (Journal::memory().unwrap(), Fake::new());
     for bad in [
         portions(1, 0.0, 1),
         portions(1, -1.0, 1),
         portions(1, f64::NAN, 1),
         portions(1, f64::INFINITY, 1),
-        cake(),
     ] {
         let id = Uuid::new_v4();
         let result = journal.submit(&diary, id, &[entry(1, 1.0, 1), bad]).await;
@@ -389,7 +388,6 @@ async fn separate_connections_racing_write_a_mixed_meal_once() {
     assert_eq!(replay.status, Status::Applied);
 }
 
-/// Quick entries stay locked, but the journal can already hold them.
 #[test]
 fn the_journal_stores_quick_entries_without_another_upgrade() {
     let (_dir, path) = temp();

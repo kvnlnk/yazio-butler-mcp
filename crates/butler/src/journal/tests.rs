@@ -16,6 +16,7 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod quick;
 mod recipes;
 mod upgrade;
 
@@ -42,7 +43,7 @@ struct Fake {
     hold: AtomicBool,
     /// Listed by ID only, whether stored or not.
     unreadable: Mutex<Vec<Uuid>>,
-    /// Stored recipes that are not at the time they were written with.
+    /// Stored recipes and quick entries that are not at the time they were written with.
     retimed: Mutex<Vec<Uuid>>,
     /// While set, the lists of recipes and quick entries are missing.
     incomplete: AtomicBool,

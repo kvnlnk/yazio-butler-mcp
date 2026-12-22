@@ -63,7 +63,7 @@ The demo resets whenever the server restarts.
 | `find_food` | Finds up to five products with brand, ID and nutrients per 100 g or 100 ml. |
 | `recent_foods` | Suggests up to 15 products from the last 100 diary entries, optionally for one meal. |
 | `saved_foods` | Lists up to 15 meals, own recipes or favorites saved in YAZIO, optionally by name. |
-| `log_meal` | Resolves up to twelve products and recipes and asks for one confirmation before submitting the meal. |
+| `log_meal` | Resolves up to twelve products, recipes and quick entries with a name and calories and asks for one confirmation before submitting the meal. |
 | `undo` | Targets a previous operation by request ID and requires a fresh confirmation. |
 
 **Live mode starts read-only.** Build with `python3 scripts/build-live.py`, then set `YAZIO_USERNAME` (your email) and `YAZIO_PASSWORD`. Future release binaries will use the same build. It bundles the shared client values published by yazio-mcp, which are not official API access and may stop working. Login, search, one snack and its undo have worked in a [smoke test](docs/live.md#smoke-test) on a single account, using a test client instead of Hermes. A [follow-up test](docs/live.md#follow-up-test) on one account also covered the period review, entries, recent foods and a two-item meal. Broader compatibility is unverified. Follow the [setup guide](docs/hermes.md#connect-a-real-account) before enabling writes.

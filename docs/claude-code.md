@@ -21,7 +21,7 @@ Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected w
 
 To confirm a form, select `confirm`, press Space to set it and then choose **Accept**. The field is required, so Claude Code shows a validation message if you leave it unset. To refuse the change, decline the form.
 
-Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, meal, products or recipes and their quantities, authorizes a change.
+Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, the meal and every item with its quantity or values, authorizes a change.
 
 Declining, adding and undoing were tested this way. The declined addition returned `NOT_CONFIRMED`. The three sample entries and 369 kcal stayed unchanged, and Claude Code did not retry.
 

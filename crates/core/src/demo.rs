@@ -13,7 +13,7 @@ use crate::recent::{Logged, MAX_ENTRIES, RecentFood, RecentFoods, rank};
 use crate::saved::{NameFilter, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
 use crate::{
     Day, DayTotals, Diary, DiaryError, Entries, Entry, Item, Meal, Nutrition, Product, Recipe,
-    Unit, Weighing,
+    Unit, Weighing, quick,
 };
 
 const fn fixture_id(n: u128) -> Uuid {
@@ -198,21 +198,20 @@ impl Demo {
         })
     }
 
-    /// Whether [`Diary::add`] accepts the item. Quick entries are not writable yet.
+    /// Whether [`Diary::add`] accepts the item.
     fn check(&self, item: &Item) -> Result<(), DiaryError> {
-        let quantity = match item {
-            Item::Product { product_id, amount } => self.find(*product_id).map(|_| *amount)?,
+        let is_quantity = |value: f64| value.is_finite() && value > 0.0;
+        let valid = match item {
+            Item::Product { product_id, amount } => {
+                self.find(*product_id).map(|_| is_quantity(*amount))?
+            }
             Item::Recipe {
                 recipe_id,
                 portions,
-            } => find_recipe(*recipe_id).map(|_| *portions)?,
-            Item::Quick { .. } => return Err(DiaryError::Rejected),
+            } => find_recipe(*recipe_id).map(|_| is_quantity(*portions))?,
+            Item::Quick { .. } => quick::is_valid(item),
         };
-        if quantity.is_finite() && quantity > 0.0 {
-            Ok(())
-        } else {
-            Err(DiaryError::Rejected)
-        }
+        valid.then_some(()).ok_or(DiaryError::Rejected)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Vec<Entry>>, DiaryError> {
@@ -746,7 +745,7 @@ mod tests {
         let good = entry(1, SKYR, 150.0, today());
         let quick = Entry {
             item: Item::Quick {
-                name: "Cake".into(),
+                name: "Cake\n".into(),
                 kcal: 250.0,
                 protein_g: None,
                 carbs_g: None,

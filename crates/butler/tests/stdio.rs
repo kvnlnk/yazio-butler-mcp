@@ -244,11 +244,7 @@ async fn saved_foods_list_every_demo_kind_read_only() {
     assert_eq!(tool["inputSchema"]["required"], json!(["kind"]));
     let description = tool["description"].as_str().unwrap();
     assert!(
-        description.contains("Product and recipe items can be passed to log_meal."),
-        "{tool}"
-    );
-    assert!(
-        description.contains("log_meal cannot write quick items yet"),
+        description.contains("Complete items can be passed to log_meal."),
         "{tool}"
     );
 
@@ -844,16 +840,18 @@ async fn recipe_forms_are_declined_like_product_forms() {
 }
 
 #[tokio::test]
-async fn item_limits_cover_products_and_recipes_together() {
+async fn item_limits_cover_every_kind_together() {
     let mut c = Client::start(true, false).await;
     let product = json!({"product_id":BREAD,"amount":1,"unit":"g"});
     let recipe = |portions: f64| json!({"recipe_id":CHILI,"portions":portions});
     let args =
         |items: Vec<Value>| json!({"request_id":uuid::Uuid::new_v4(),"meal":"snack","items":items});
-    let mut full = vec![product.clone(); 6];
-    full.extend(vec![recipe(1.0); 6]);
+    let quick = json!({"name":"Cake","kcal":250});
+    let mut full = vec![product.clone(); 4];
+    full.extend(vec![recipe(1.0); 4]);
+    full.extend(vec![quick.clone(); 4]);
     let mut too_many = full.clone();
-    too_many.push(product.clone());
+    too_many.push(quick);
 
     for (items, positions) in [
         (vec![recipe(0.01)], 1),
@@ -902,12 +900,27 @@ async fn item_limits_cover_products_and_recipes_together() {
         json!({"recipe_id":CHILI}),
         json!({"recipe_id":CHILI,"portions":"1"}),
         json!({"recipe_id":CHILI,"portions":1,"note":"x"}),
-        json!({"name":"Cake","kcal":250}),
+        json!({"name":"Cake"}),
+        json!({"kcal":250}),
+        json!({"name":null,"kcal":250}),
+        json!({"name":"Cake","kcal":null}),
+        json!({"name":"Cake","kcal":"250"}),
+        json!({"name":"Cake","kcal":250,"protein_g":"3"}),
+        json!({"name":"Cake","kcal":250,"sugar_g":3}),
         json!({"name":"Cake","nutrients":{"kcal":250}}),
+        json!({"name":"Cake","kcal":250,"product_id":BREAD}),
+        json!({"name":"Cake","kcal":250,"product_id":null}),
+        json!({"name":"Cake","kcal":250,"portions":1}),
+        json!({"name":"Cake","kcal":250,"recipe_id":CHILI,"portions":1}),
+        json!({"product_id":BREAD,"amount":1,"unit":"g","name":"Bread"}),
+        json!({"recipe_id":CHILI,"portions":1,"kcal":250}),
         json!({}),
         // Values in the order of the fields are not an object.
         json!([CHILI, 1]),
         json!([BREAD, 1, "g"]),
+        json!(["Cake", 250]),
+        json!(["Cake", 250, 3, null, null]),
+        json!([{"name":"Cake","kcal":250}]),
         json!([{"recipe_id":CHILI,"portions":1}]),
         json!([]),
     ] {
@@ -920,7 +933,7 @@ async fn item_limits_cover_products_and_recipes_together() {
 }
 
 #[tokio::test]
-async fn log_meal_schema_offers_products_or_recipes_only() {
+async fn log_meal_schema_offers_three_separate_kinds() {
     let mut c = Client::start(true, false).await;
     c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
         .await;
@@ -934,29 +947,215 @@ async fn log_meal_schema_offers_products_or_recipes_only() {
         (&json!(1), &json!(12))
     );
     let options = input["$defs"]["Portion"]["anyOf"].as_array().unwrap();
-    let fields: Vec<Vec<_>> = options
+    let fields: Vec<(Vec<_>, usize)> = options
         .iter()
         .map(|option| {
             let name = option["$ref"].as_str().unwrap().rsplit('/').next();
             let schema = &input["$defs"][name.unwrap()];
             assert_eq!(schema["additionalProperties"], false, "{schema}");
             let fields = schema["properties"].as_object().unwrap();
-            assert_eq!(schema["required"].as_array().unwrap().len(), fields.len());
             let mut fields: Vec<_> = fields.keys().map(String::as_str).collect();
             fields.sort_unstable();
-            fields
+            (fields, schema["required"].as_array().unwrap().len())
         })
         .collect();
     assert_eq!(
         fields,
         [
-            vec!["amount", "product_id", "unit"],
-            vec!["portions", "recipe_id"]
+            (vec!["amount", "product_id", "unit"], 3),
+            (vec!["portions", "recipe_id"], 2),
+            (vec!["carbs_g", "fat_g", "kcal", "name", "protein_g"], 2),
         ]
     );
+    let quick = &input["$defs"]["QuickPortion"];
+    assert_eq!(quick["required"], json!(["name", "kcal"]));
+    let quick = &quick["properties"];
+    assert_eq!(
+        (&quick["name"]["minLength"], &quick["name"]["maxLength"]),
+        (&json!(1), &json!(80))
+    );
+    for (field, max) in [
+        ("kcal", 10000.0),
+        ("protein_g", 1000.0),
+        ("carbs_g", 1000.0),
+        ("fat_g", 1000.0),
+    ] {
+        assert_eq!(quick[field]["minimum"].as_f64(), Some(0.0), "{quick}");
+        assert_eq!(quick[field]["maximum"].as_f64(), Some(max), "{quick}");
+    }
     let portions = &input["$defs"]["RecipePortion"]["properties"]["portions"];
     assert_eq!(portions["minimum"].as_f64(), Some(0.01), "{portions}");
     assert_eq!(portions["maximum"].as_f64(), Some(100.0), "{portions}");
+}
+
+// --- Quick entries ---
+
+/// A saved or logged item as an argument for `log_meal`.
+fn repeated(item: &Value) -> Value {
+    match item["kind"].as_str().unwrap() {
+        "product" => {
+            json!({"product_id":item["product_id"],"amount":item["amount"],"unit":item["unit"]})
+        }
+        "recipe" => json!({"recipe_id":item["recipe_id"],"portions":item["portions"]}),
+        "quick" => {
+            let mut quick = item["nutrients"].clone();
+            quick["name"] = item["name"].clone();
+            quick
+        }
+        kind => panic!("{kind}"),
+    }
+}
+
+#[tokio::test]
+async fn saved_meal_of_every_kind_is_logged_checked_replayed_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let saved = c
+        .call("saved_foods", json!({"kind":"meals","name":"lunch box"}))
+        .await;
+    let saved = saved["result"]["structuredContent"]["meals"][0]["items"].clone();
+    let saved = saved.as_array().unwrap();
+    let kinds: Vec<_> = saved.iter().map(|item| &item["kind"]).collect();
+    assert_eq!(kinds, ["product", "recipe", "quick"]);
+    let items: Vec<_> = saved.iter().map(repeated).collect();
+
+    let query = json!({"date":tomorrow(&mut c).await,"include_entries":true});
+    let before = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":query["date"],"meal":"lunch","items":items});
+    let prompt = c.call("log_meal", args.clone()).await;
+    let date = query["date"].as_str().unwrap();
+    let preview = format!(
+        "{date} · Lunch\n• 100 g — Vollkornbrot\n• 0.5 recipe portions — Bean chili\n\
+         • 90 kcal quick entry, protein not given — Dressing\n\
+         510 kcal · 18.0 g protein (incomplete)"
+    );
+    let expected = format!("Add these items (offline demo)?\n{preview}");
+    assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+    let result = accept(&mut c, prompt).await;
+    let receipt = json!({"request_id":id,"status":"applied"});
+    assert_eq!(result["result"]["structuredContent"], receipt, "{result}");
+
+    let logged = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(logged["entries_complete"], true);
+    assert_eq!(logged["consumed"]["kcal"], 510.0);
+    let mut entries = logged["entries"].as_array().unwrap().clone();
+    for entry in &mut entries {
+        let meal = entry.as_object_mut().unwrap().remove("meal");
+        assert_eq!(meal, Some(json!("lunch")));
+    }
+    assert_eq!(&entries, saved);
+
+    // A retry needs no form and adds nothing. Other values are a conflict.
+    let replay = c.call("log_meal", args.clone()).await;
+    assert_eq!(replay["result"]["structuredContent"], receipt, "{replay}");
+    for (field, value) in [
+        ("kcal", json!(91)),
+        ("name", json!("Dip")),
+        ("fat_g", json!(0)),
+    ] {
+        let mut conflict = args.clone();
+        conflict["items"][2][field] = value;
+        let conflict = c.call("log_meal", conflict).await;
+        let code = &conflict["result"]["structuredContent"]["code"];
+        assert_eq!(code, "JOURNAL_ERROR", "{conflict}");
+    }
+    let same = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(same, logged);
+
+    // Undo has its own form, and declining it removes nothing.
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let expected = format!("Remove these items (offline demo)?\n{preview}");
+    assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+    c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"action":"decline"}}))
+        .await;
+    let declined = c.read().await;
+    let code = &declined["result"]["structuredContent"]["code"];
+    assert_eq!(code, "NOT_CONFIRMED", "{declined}");
+    let same = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(same, logged);
+
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let result = accept(&mut c, prompt).await;
+    let status = &result["result"]["structuredContent"]["status"];
+    assert_eq!(status, "undone", "{result}");
+    let after = c.call("day", query).await["result"]["structuredContent"].clone();
+    assert_eq!(after, before);
+    let late = c.call("log_meal", args).await;
+    let status = &late["result"]["structuredContent"]["status"];
+    assert_eq!(status, "undone", "{late}");
+}
+
+#[tokio::test]
+async fn quick_entry_is_shown_and_logged_under_its_cleaned_name() {
+    let mut c = Client::start(true, false).await;
+    let query = json!({"date":tomorrow(&mut c).await,"include_entries":true});
+    let args = json!({"request_id":uuid::Uuid::new_v4(),"date":query["date"],"meal":"dinner","items":[
+        {"name":" Döner\r\n\u{202e}(groß)\u{7}\u{2066} <b>\t ","kcal":650.25,"protein_g":0,"carbs_g":70.125}]});
+    let prompt = c.call("log_meal", args.clone()).await;
+    let expected = format!(
+        "Add these items (offline demo)?\n{} · Dinner\n\
+         • 650.25 kcal quick entry, 0 g protein, 70.125 g carbs — Döner(groß) b\n\
+         650 kcal · 0.0 g protein",
+        query["date"].as_str().unwrap()
+    );
+    assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+    let result = accept(&mut c, prompt).await;
+    let status = &result["result"]["structuredContent"]["status"];
+    assert_eq!(status, "applied", "{result}");
+    let day = c.call("day", query).await;
+    assert_eq!(
+        day["result"]["structuredContent"]["entries"],
+        json!([{"kind":"quick","meal":"dinner","name":"Döner(groß) b",
+            "nutrients":{"kcal":650.25,"protein_g":0.0,"carbs_g":70.125}}])
+    );
+    let replay = c.call("log_meal", args).await;
+    let status = &replay["result"]["structuredContent"]["status"];
+    assert_eq!(status, "applied", "{replay}");
+}
+
+#[tokio::test]
+async fn quick_entry_limits_are_inclusive() {
+    let mut c = Client::start(true, false).await;
+    let args =
+        |item: &Value| json!({"request_id":uuid::Uuid::new_v4(),"meal":"snack","items":[item]});
+    for item in [
+        json!({"name":"A","kcal":0}),
+        json!({"name":"ä".repeat(80),"kcal":10000}),
+        json!({"name":"Cake","kcal":1,"protein_g":0,"carbs_g":0,"fat_g":0}),
+        json!({"name":"Cake","kcal":1,"protein_g":1000,"carbs_g":1000,"fat_g":1000}),
+        json!({"name":"Cake","kcal":1,"protein_g":null}),
+    ] {
+        let prompt = c.call("log_meal", args(&item)).await;
+        let message = prompt["params"]["message"].as_str().unwrap();
+        let shown = format!(" — {}\n", item["name"].as_str().unwrap());
+        assert!(message.contains(&shown), "{message}");
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+    let total = c.total().await;
+    for item in [
+        json!({"name":"","kcal":1}),
+        json!({"name":"   ","kcal":1}),
+        json!({"name":"\n\u{202e}\u{0}","kcal":1}),
+        json!({"name":"(...)","kcal":1}),
+        json!({"name":"a".repeat(81),"kcal":1}),
+        // The length counts before cleaning, so nothing is cut off silently.
+        json!({"name":format!("a{}", "\n".repeat(80)),"kcal":1}),
+        json!({"name":"Cake","kcal":-0.01}),
+        json!({"name":"Cake","kcal":10000.01}),
+        json!({"name":"Cake","kcal":1,"protein_g":-0.01}),
+        json!({"name":"Cake","kcal":1,"protein_g":1000.01}),
+        json!({"name":"Cake","kcal":1,"carbs_g":-0.01}),
+        json!({"name":"Cake","kcal":1,"carbs_g":1000.01}),
+        json!({"name":"Cake","kcal":1,"fat_g":-0.01}),
+        json!({"name":"Cake","kcal":1,"fat_g":1000.01}),
+    ] {
+        let reply = c.call("log_meal", args(&item)).await;
+        let code = &reply["result"]["structuredContent"]["code"];
+        assert_eq!(code, "INVALID_MEAL", "{item}: {reply}");
+    }
+    assert_eq!(c.total().await, total);
 }
 
 // --- Journal upgrade ---

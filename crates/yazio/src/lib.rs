@@ -17,6 +17,7 @@ use butler_core::{
     Day, DayTotals, Diary, DiaryError, Entries, Entry, Item, Meal, Product, Recipe, Weighing,
     exercise::Exercises,
     intake::Intakes,
+    quick,
     recent::{MAX_ENTRIES, RecentFoods, rank},
     saved::{SavedFoods, SavedKind},
 };
@@ -207,14 +208,15 @@ impl Diary for Yazio {
         saved::read(&self.http, kind, name).await
     }
 
-    /// The format for recipes is known only from the public yazio-mcp client, never verified live.
+    /// The formats for recipes and quick entries are known only from the public yazio-mcp client,
+    /// never verified live.
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
         if entries.is_empty() {
             return Ok(());
         }
         ensure(is_valid_batch(entries.iter().map(|entry| entry.id)))?;
         ensure(entries.iter().all(is_valid_entry))?;
-        let body = wire::NewItems::new(entries)?;
+        let body = wire::NewItems::new(entries);
         self.http.write(Method::POST, CONSUMED_ITEMS, &body).await
     }
 
@@ -260,14 +262,14 @@ fn is_valid_batch(ids: impl ExactSizeIterator<Item = Uuid>) -> bool {
 }
 
 fn is_valid_entry(entry: &Entry) -> bool {
-    let (food_id, quantity, max) = match entry.item {
-        Item::Product { product_id, amount } => (product_id, amount, MAX_AMOUNT),
+    let is_food = |id: Uuid, quantity: f64, max| !id.is_nil() && quantity > 0.0 && quantity <= max;
+    let valid_item = match entry.item {
+        Item::Product { product_id, amount } => is_food(product_id, amount, MAX_AMOUNT),
         Item::Recipe {
             recipe_id,
             portions,
-        } => (recipe_id, portions, MAX_PORTIONS),
-        // Not writable yet.
-        Item::Quick { .. } => return false,
+        } => is_food(recipe_id, portions, MAX_PORTIONS),
+        Item::Quick { .. } => quick::is_valid(&entry.item),
     };
-    !food_id.is_nil() && quantity > 0.0 && quantity <= max && is_valid_date(entry.date)
+    valid_item && is_valid_date(entry.date)
 }
