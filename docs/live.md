@@ -20,7 +20,7 @@ An MCP test client ran a live build of commit `0ac6b8f` over local stdio with pr
 - `period` matched individual `day` reads over a week. Missing dates had null values and, like today, did not affect the summary.
 - `day` listed a product, a recipe with a fractional portion and a quick entry with only calories as complete. The quick entry was counted once in both `day` and `period`.
 - `recent_foods` worked without a filter and for each of the four meals. Sampled products matched `day`. Recipes and quick entries were left out.
-- The duplicate notice showed the exact name and amount for a new request ID. Declining returned `NOT_CONFIRMED` and left `day` unchanged.
+- For a product that was already logged, a new request ID led to a form with the duplicate notice, showing the exact name and amount. The form was declined, which returned `NOT_CONFIRMED` and left `day` unchanged. No duplicate was added.
 - A confirmed batch of two items with a fractional amount was `applied`, and replaying it changed nothing. A separately confirmed undo restored the day.
 - In a second run, an entry was added in the app before the undo. Only the batch was removed.
 
@@ -48,7 +48,7 @@ A checked item has passed on that one account, except for the client items, whic
 ### Writing
 
 - [x] Decline an addition. Check for `NOT_CONFIRMED` and an unchanged `day`.
-- [x] Add a product again under a new request ID. Check that the duplicate notice shows its exact name and amount.
+- [x] Request an already logged product under a new request ID. Check that the duplicate notice shows its exact name and amount, then decline so that no duplicate is added.
 - [x] Approve a small batch with a fractional amount. Check that the receipt is `applied`, which requires matching IDs, dates, meals and amounts.
 - [ ] Compare the raw entry IDs and midnight timestamps with the submitted values and the intended date.
 - [x] Replay the identical request ID. Confirm the count stays unchanged. Stop if the IDs or quantities differ.
@@ -58,7 +58,7 @@ A checked item has passed on that one account, except for the client items, whic
 ### Clients
 
 - [x] Try the offline [Claude Code walkthrough](claude-code.md#start-with-a-synthetic-diary), confirming an addition and its undo. Passed with Claude Code 2.1.355 and the demo.
-- [ ] Decline a form in Claude Code and check that the demo diary is unchanged.
+- [x] Decline an addition in Claude Code. Check for `NOT_CONFIRMED`, unchanged demo entries and totals, and no retry. Passed with Claude Code 2.1.355 and the demo.
 - [ ] Try the offline [Hermes walkthrough](hermes.md) on your client. Verify that every amount, product, date, meal and action is visible before a decision.
 - [ ] Use a live account through Claude Code.
 - [ ] Use a live account through Hermes.
