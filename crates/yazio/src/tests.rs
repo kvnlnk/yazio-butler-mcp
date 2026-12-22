@@ -2433,6 +2433,49 @@ async fn quick_rows_keep_what_is_readable_and_mark_another_time() {
     }
 }
 
+/// Values by position are an unknown format, even if they would match what was sent.
+#[tokio::test]
+async fn quick_rows_with_nutrients_in_an_array_are_unreadable() {
+    let own = Entry {
+        item: quick_item("Cake", 250.0, [None; 3]),
+        meal: Meal::Breakfast,
+        ..entry(ENTRY.as_u128())
+    };
+    let foreign = Uuid::from_u128(1);
+    let row = |id: Uuid, nutrients: Value| {
+        let mut row = eaten(json!({"name": "Cake", "nutrients": nutrients}));
+        row["id"] = json!(id);
+        row["date"] = json!("2026-12-17 00:00:00");
+        row
+    };
+    for array in [
+        json!([250, null, null, null]),
+        json!([250.0, 1.0, 2.0, 3.0]),
+        json!([250]),
+        json!([{"energy.energy": 250.0}]),
+        json!([]),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let body = items(json!([]), json!([]), json!([row(ENTRY, array.clone())]));
+        mock_get(&server, "/user/consumed-items", body).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        assert_eq!(entries.rows, [], "{array}");
+        assert_eq!(entries.other_ids, [ENTRY], "{array}");
+        assert_eq!(entries.verify([&own]), Err(DiaryError::InvalidResponse));
+
+        // The same row of someone else hides nothing.
+        let (server, yazio) = signed_in().await;
+        let readable = row(ENTRY, json!({"energy.energy": 250.0}));
+        let rows = json!([row(foreign, array.clone()), readable]);
+        let body = items(json!([]), json!([]), rows);
+        mock_get(&server, "/user/consumed-items", body).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        assert_eq!(entries.rows, std::slice::from_ref(&own), "{array}");
+        assert_eq!(entries.other_ids, [foreign], "{array}");
+        assert_eq!(entries.verify([&own]), Ok(()));
+    }
+}
+
 /// A 2xx reply proves nothing. Reading shows which part of a meal arrived.
 #[tokio::test]
 async fn a_partly_stored_meal_reads_back_without_the_missing_quick_entry() {

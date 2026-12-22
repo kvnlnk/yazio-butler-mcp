@@ -103,7 +103,7 @@ pub enum PreviewError {
     #[error("recipe portions must be 0.01 to 100")]
     Portions,
     #[error(
-        "a quick entry needs a name of 1 to 80 characters with a letter or digit, 0 to 10000 kcal and 0 to 1000 g of each given macro"
+        "a quick entry needs a printable name of 1 to 80 characters, 0 to 10000 kcal and 0 to 1000 g of each given macro"
     )]
     Quick,
     #[error(transparent)]
@@ -557,7 +557,7 @@ mod tests {
         );
 
         // A name that would be shown differently from what is sent is never shown at all.
-        for name in ["Ca\nke", " Cake", "\u{202e}Cake", "", "..."] {
+        for name in ["Ca\nke", " Cake", "\u{202e}Cake", "", " "] {
             let entry = quick(name, 250., [None; 3]);
             assert!(describe(&[(entry, Details::Quick)]).is_err(), "{name:?}");
         }

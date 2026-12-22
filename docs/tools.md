@@ -159,7 +159,7 @@ Use a quick entry for food without a matching product, such as a restaurant meal
 
 Leave out a macro that is unknown, or set it to null. It is then not sent, not even as zero. Without `protein_g` the form says `protein not given` and marks the protein total as incomplete. Missing carbs or fat are simply not listed.
 
-Letters, digits, spaces and the characters `.,%()-/+&’'` are kept in the name. Everything else is removed, including line breaks, control characters and emoji, and so are spaces at both ends. The form, YAZIO and the journal all get this cleaned name. It must still contain a letter or digit. The limit of 80 characters applies before cleaning, and longer names are refused instead of cut off. A retry uses the original arguments.
+Letters, digits, spaces and the characters `.,%()-/+&’'` are kept in the name. Everything else is removed, including line breaks, control characters and emoji, and so are spaces at both ends. The form, YAZIO and the journal all get this cleaned name. If nothing is left of it, the item is refused. The limit of 80 characters applies before cleaning, and longer names are refused instead of cut off. A retry uses the original arguments.
 
 After sending, only the name, meal, time and the values that were sent are compared. YAZIO may add macros without affecting the receipt or undo. Undoing quick entries requests no product or recipe.
 

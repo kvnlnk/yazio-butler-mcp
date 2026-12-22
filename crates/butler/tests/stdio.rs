@@ -1120,6 +1120,9 @@ async fn quick_entry_limits_are_inclusive() {
         |item: &Value| json!({"request_id":uuid::Uuid::new_v4(),"meal":"snack","items":[item]});
     for item in [
         json!({"name":"A","kcal":0}),
+        // Any character that stays in the name is enough.
+        json!({"name":"+","kcal":1}),
+        json!({"name":"(...)","kcal":1}),
         json!({"name":"ä".repeat(80),"kcal":10000}),
         json!({"name":"Cake","kcal":1,"protein_g":0,"carbs_g":0,"fat_g":0}),
         json!({"name":"Cake","kcal":1,"protein_g":1000,"carbs_g":1000,"fat_g":1000}),
@@ -1138,7 +1141,7 @@ async fn quick_entry_limits_are_inclusive() {
         json!({"name":"","kcal":1}),
         json!({"name":"   ","kcal":1}),
         json!({"name":"\n\u{202e}\u{0}","kcal":1}),
-        json!({"name":"(...)","kcal":1}),
+        json!({"name":" \u{2066}🍕\t ","kcal":1}),
         json!({"name":"a".repeat(81),"kcal":1}),
         // The length counts before cleaning, so nothing is cut off silently.
         json!({"name":format!("a{}", "\n".repeat(80)),"kcal":1}),

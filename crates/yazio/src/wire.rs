@@ -4,7 +4,7 @@ use butler_core::{
 };
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::MAX_AMOUNT;
@@ -323,21 +323,8 @@ struct ConsumedQuick {
     date: String,
     daytime: Meal,
     name: String,
-    nutrients: ConsumedNutrients,
-}
-
-/// Only calories are required. An unusable macro counts as absent, so it never hides the row, but an
-/// own entry that was sent with this macro counts as changed.
-#[derive(Deserialize)]
-struct ConsumedNutrients {
-    #[serde(rename = "energy.energy")]
-    kcal: f64,
-    #[serde(rename = "nutrient.protein", default)]
-    protein: Value,
-    #[serde(rename = "nutrient.carb", default)]
-    carbs: Value,
-    #[serde(rename = "nutrient.fat", default)]
-    fat: Value,
+    /// A map, because a derived struct would also accept an array with values by position.
+    nutrients: Map<String, Value>,
 }
 
 impl ConsumedItems {
@@ -416,17 +403,20 @@ impl ConsumedRecipe {
 }
 
 impl ConsumedQuick {
-    /// Keeps the name as it is, so that any change to an own entry stays visible.
+    /// Keeps the name as it is, so that any change to an own entry stays visible. Only calories are
+    /// required. An unusable macro counts as absent, so it never hides the row, but an own entry
+    /// that was sent with this macro counts as changed.
     fn into_entry(self, date: Date) -> Result<Entry, DiaryError> {
         check(is_on(&self.date, date))?;
+        let value = |key: &str| self.nutrients.get(key).and_then(Value::as_f64);
         Ok(Entry {
             id: self.id,
             item: Item::Quick {
+                kcal: value("energy.energy").ok_or(DiaryError::InvalidResponse)?,
+                protein_g: value("nutrient.protein"),
+                carbs_g: value("nutrient.carb"),
+                fat_g: value("nutrient.fat"),
                 name: self.name,
-                kcal: self.nutrients.kcal,
-                protein_g: self.nutrients.protein.as_f64(),
-                carbs_g: self.nutrients.carbs.as_f64(),
-                fat_g: self.nutrients.fat.as_f64(),
             },
             meal: self.daytime,
             date,

@@ -28,7 +28,7 @@ pub fn is_valid(item: &Item) -> bool {
     else {
         return false;
     };
-    name.contains(char::is_alphanumeric)
+    !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
         && *name == clean_name(name)
         && (0.0..=MAX_KCAL).contains(kcal)
@@ -74,6 +74,8 @@ mod tests {
         let longest = "ä".repeat(80);
         for item in [
             quick("7", 0.0, None, None, None),
+            quick("+", 1.0, None, None, None),
+            quick("(...)", 1.0, None, None, None),
             quick(&longest, 10_000.0, Some(1000.0), Some(1000.0), Some(1000.0)),
             quick("Cake", 0.5, Some(0.0), None, Some(0.0)),
         ] {
@@ -82,7 +84,6 @@ mod tests {
         for item in [
             quick("", 1.0, None, None, None),
             quick(" ", 1.0, None, None, None),
-            quick("...", 1.0, None, None, None),
             quick(" Cake", 1.0, None, None, None),
             quick("Ca\nke", 1.0, None, None, None),
             quick("Cake\u{202e}", 1.0, None, None, None),
