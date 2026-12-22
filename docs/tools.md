@@ -4,10 +4,67 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `day` | Optional `date` | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. |
+| `day` | Optional `date` and `include_entries` (default false) | Daily `consumed`, `goal`, `remaining`, `water_ml` and date. Missing targets are null. Negative remainder means over target. With `include_entries`, also the foods. See [Day entries](#day-entries). |
+| `period` | Required `start` and `end`, both inclusive | One entry per date plus a summary. At most 31 days, ending today or earlier. See [Period review](#period-review). |
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
+| `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items` | Receipt after confirmation. Use the same ID and exact arguments for a status check. |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
+
+## Day entries
+
+`day` with `include_entries: true` adds `entries_complete` and `entries`. Without the flag the result contains neither.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `product`, `recipe` or `quick`. |
+| `meal`, `name`, `brand` | As logged. Only some products have a brand. |
+| `product_id`, `unit` | Products only. |
+| `amount` | Products only, in `unit`. |
+| `portions` | Recipes only. |
+| `nutrients` | `kcal`, `protein_g`, `carbs_g` and `fat_g` for the whole intake. Each can be absent. |
+
+Unknown fields are omitted. `entries_complete` is false if a required detail could not be read or rows may be missing. A brand is never required, and a quick entry only needs its name, meal and calories. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`. Totals remain available without the flag.
+
+Never add up entries to get daily totals. `consumed` comes from the diary itself.
+
+To repeat a meal, pass the `product_id`, `amount` and `unit` of its product entries to `log_meal` with a fresh `request_id` and the new date. Recipes and quick entries cannot be logged. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
+
+## Period review
+
+Each item in `days` has a `date`, `status`, `consumed` and `kcal_goal`.
+
+| Status | Meaning |
+| --- | --- |
+| `logged` | A past date with a record, even if its values are zero. The day can still be incomplete. |
+| `missing` | A past date without a record. `consumed` is null. |
+| `in_progress` | Today in `BUTLER_TIMEZONE`. `consumed` is null until there is a record. |
+
+`summary` covers `logged` days only, so today and missing days never affect it. It contains `logged_days`, the `average` per nutrient (null without logged days) and `protein_goal_days`, the number of logged days that reached `protein_goal_g`. A null `average` does not mean that nothing was logged, because today can still have a `consumed` value.
+
+`protein_goal_g` is the goal on the end date, applied to every day. It is not the historical goal of each day. It and `protein_goal_days` are null when no goal is available.
+
+A reversed range, a future `end` or more than 31 days returns `INVALID_PERIOD` without contacting YAZIO.
+
+On one account, a week of live results [matched individual `day` reads](live.md#follow-up-test). A full week has not been compared with the app. It is also open whether `kcal_goal` includes activity.
+
+## Recent foods
+
+`recent_foods` suggests foods you have actually logged, for example as ideas for dinner. It reads the last 100 diary entries only, so older foods never appear. Recipes, quick entries and unknown entry types count towards the 100 but are not returned.
+
+Each item in `products` has the fields of a `find_food` product and three more.
+
+| Field | Meaning |
+| --- | --- |
+| `last_amount` | Amount of the latest matching entry, in `unit`. |
+| `last_logged` | Date of that entry. |
+| `times_logged` | Number of matching entries among the last 100. |
+
+Products are ordered by `times_logged`, then by the latest entry. With `meal`, entries of other meals are ignored before anything is counted. `complete` is false if an entry or a product could not be read. Unreadable products are left out and not replaced. If the list itself cannot be read or authentication fails, the call returns `DIARY_ERROR`.
+
+The first call costs one request plus one per product, at most 16. Successfully loaded product details then stay in memory until the server stops. Repeating the call costs one request if it selects the same products and all of them loaded successfully. Newly selected products and those that failed before cost one more request each. These counts exclude logging in, renewing a token and the single repeat of a read that was refused with HTTP 401. Only this tool uses the stored details. `log_meal` and `undo` always read products again.
+
+On one account, sampled live results [matched `day`](live.md#follow-up-test). The order of the underlying list, the limit of 100 and the counts have not been checked independently.
 
 ## Example meal
 
@@ -23,6 +80,32 @@ Use the demo only with this example product ID. Generate a fresh request UUID fo
 }
 ```
 
+## Duplicate notice
+
+Before asking for confirmation, `log_meal` reads the product entries of the target date. If a product is already logged for the same date and meal, the form adds a line with its existing amounts.
+
+```text
+Already logged for this date and meal: 200 ml — Milk 1.5%
+```
+
+The notice never blocks the addition. It ignores recipes and quick entries, and it reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. Replays and undo have no notice.
+
+## Errors
+
+Failed calls return a `code` and usually a `message`. Uncertain writes return a [receipt status](#receipts) instead.
+
+| Code | Meaning |
+| --- | --- |
+| `NOT_CONFIRMED` | The form was declined, expired or could not be answered. This attempt changed nothing. |
+| `FORM_REQUIRED` | The client does not support form elicitation. This attempt changed nothing. |
+| `DIARY_ERROR` | The diary or a product could not be read. From `log_meal` or `undo`, this attempt changed nothing. |
+| `INVALID_MEAL` | Use 1 to 12 items, the product's base unit and an amount from 0.01 to 10000. |
+| `INVALID_PERIOD` | See [Period review](#period-review). |
+| `INVALID_QUERY` | The search text is empty or longer than 256 bytes. |
+| `JOURNAL_ERROR` | The message gives the reason, such as an unknown or reused request ID or an entry changed in the app. If it says that the outcome may be unknown, inspect the diary before any further change. |
+
+An error on a repeated request says nothing about the original attempt. Never use a new `request_id` to get around an error or an uncertain result.
+
 ## Receipts
 
 | Status | What to tell the user |
@@ -34,4 +117,4 @@ Use the demo only with this example product ID. Generate a fresh request UUID fo
 | `undone` | The operation has been removed on the original date. A replay will not restore it. |
 | `undo_unconfirmed` | Removal could not be verified. Check for moved entries or delayed updates. |
 
-The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal. A replay checks a historical operation, so use `day` for current totals. If the original product becomes unavailable, undo or replay may fail. Check the app manually in that case.
+The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal, so check the [duplicate notice](#duplicate-notice) before confirming. A replay checks a historical operation, so use `day` for current totals. If the original product becomes unavailable, undo or replay may fail. Check the app manually in that case.

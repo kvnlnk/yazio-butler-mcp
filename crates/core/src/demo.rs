@@ -1,11 +1,14 @@
 //! Offline diary with synthetic data. Deterministic, and nothing is persisted.
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use jiff::civil::Date;
+use jiff::{ToSpan, civil::Date};
 use uuid::Uuid;
 
-use crate::{Day, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit};
+use crate::intake::{Intake, Intakes};
+use crate::recent::{Logged, RecentFood, RecentFoods, rank};
+use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit};
 
 const fn fixture_id(n: u128) -> Uuid {
     Uuid::from_u128(0x00000000_0000_4000_8000_000000000000 | n)
@@ -20,12 +23,26 @@ const EGG: Uuid = fixture_id(0x6);
 const BREAD: Uuid = fixture_id(0x7);
 const CHICKEN: Uuid = fixture_id(0x8);
 
+/// Days before today, meal, product and amount. Nothing is logged three days ago.
+const SAMPLE: [(i64, Meal, Uuid, f64); 10] = [
+    (0, Meal::Breakfast, OATS, 50.0),
+    (0, Meal::Breakfast, MILK, 200.0),
+    (0, Meal::Breakfast, BANANA, 100.0),
+    (1, Meal::Lunch, BREAD, 100.0),
+    (1, Meal::Dinner, CHICKEN, 300.0),
+    (1, Meal::Snack, SKYR, 500.0),
+    (2, Meal::Lunch, CHICKEN, 200.0),
+    (2, Meal::Dinner, BREAD, 150.0),
+    (4, Meal::Breakfast, OATS, 80.0),
+    (4, Meal::Breakfast, MILK, 300.0),
+];
+
 struct Food {
     product: Product,
     aliases: &'static str,
 }
 
-/// In-memory [`Diary`] with a small catalogue and one breakfast on `today`.
+/// In-memory [`Diary`] with a small catalogue, one breakfast on `today` and a few earlier meals.
 pub struct Demo {
     foods: Vec<Food>,
     entries: Mutex<Vec<Entry>>,
@@ -33,15 +50,16 @@ pub struct Demo {
 
 impl Demo {
     pub fn new(today: Date) -> Self {
-        let breakfast = [(OATS, 50.0), (MILK, 200.0), (BANANA, 100.0)];
         let entries = (0x101..)
-            .zip(breakfast)
-            .map(|(n, (product_id, amount))| Entry {
-                id: fixture_id(n),
-                product_id,
-                amount,
-                meal: Meal::Breakfast,
-                date: today,
+            .zip(SAMPLE)
+            .filter_map(|(n, (days_ago, meal, product_id, amount))| {
+                Some(Entry {
+                    id: fixture_id(n),
+                    product_id,
+                    amount,
+                    meal,
+                    date: today.checked_sub(days_ago.days()).ok()?,
+                })
             })
             .collect();
         Self {
@@ -83,6 +101,25 @@ impl Diary for Demo {
         })
     }
 
+    async fn nutrients_daily(&self, start: Date, end: Date) -> Result<Vec<DayTotals>, DiaryError> {
+        let dates: BTreeSet<Date> = self
+            .lock()?
+            .iter()
+            .map(|entry| entry.date)
+            .filter(|date| (start..=end).contains(date))
+            .collect();
+        let mut rows = Vec::with_capacity(dates.len());
+        for date in dates {
+            let day = self.day(date).await?;
+            rows.push(DayTotals {
+                date,
+                consumed: day.consumed,
+                kcal_goal: day.goal.map(|goal| goal.kcal),
+            });
+        }
+        Ok(rows)
+    }
+
     /// Every query word must start a word of the name or an alias.
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError> {
         let wanted = words(query);
@@ -110,6 +147,45 @@ impl Diary for Demo {
     async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
         let entries = self.lock()?;
         Ok(entries.iter().filter(|e| e.date == date).cloned().collect())
+    }
+
+    async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
+        let entries = self
+            .entries(date)
+            .await?
+            .iter()
+            .map(|entry| Ok(Intake::from_product(entry, self.find(entry.product_id)?)))
+            .collect::<Result<_, DiaryError>>()?;
+        Ok(Intakes {
+            complete: true,
+            entries,
+        })
+    }
+
+    async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+        // New entries are appended, so on the same date the later one is newer.
+        let entries = self
+            .lock()?
+            .iter()
+            .rev()
+            .map(|entry| Logged {
+                product_id: entry.product_id,
+                amount: entry.amount,
+                meal: entry.meal,
+                at: entry.date.at(0, 0, 0, 0),
+            })
+            .collect();
+        let products = rank(entries, meal)
+            .into_iter()
+            .map(|usage| {
+                let product = self.find(usage.product_id)?.clone();
+                Ok(RecentFood::new(product, usage))
+            })
+            .collect::<Result<_, DiaryError>>()?;
+        Ok(RecentFoods {
+            complete: true,
+            products,
+        })
     }
 
     /// Adds all entries or none.
@@ -242,7 +318,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starts_with_one_breakfast_today_only() {
+    async fn daily_totals_cover_both_boundaries_and_skip_empty_days() {
+        let demo = Demo::new(today());
+        let ago = |days: i64| today().checked_sub(days.days()).unwrap();
+        for (start, end, expected) in [
+            (ago(4), today(), vec![ago(4), ago(2), ago(1), today()]),
+            (ago(2), ago(1), vec![ago(2), ago(1)]),
+            (ago(3), ago(3), vec![]),
+        ] {
+            let rows = demo.nutrients_daily(start, end).await.unwrap();
+            let dates: Vec<_> = rows.iter().map(|row| row.date).collect();
+            assert_eq!(dates, expected);
+            for row in rows {
+                let day = demo.day(row.date).await.unwrap();
+                assert_eq!(row.consumed, day.consumed);
+                assert_eq!(row.kcal_goal, Some(2000.0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_with_one_breakfast_today() {
         let demo = Demo::new(today());
         let entries = demo.entries(today()).await.unwrap();
         assert_eq!(entries.len(), 3);
@@ -255,6 +351,64 @@ mod tests {
         let day = demo.day(tomorrow).await.unwrap();
         assert_eq!(day.date, tomorrow);
         assert_eq!(day.consumed, Nutrition::default());
+    }
+
+    #[tokio::test]
+    async fn intakes_describe_each_entry_scaled_to_its_amount() {
+        let demo = Demo::new(today());
+        let intakes = demo.intakes(today()).await.unwrap();
+        assert!(intakes.complete);
+        let ids: Vec<_> = intakes.entries.iter().map(|row| row.product_id).collect();
+        assert_eq!(ids, [Some(OATS), Some(MILK), Some(BANANA)]);
+        let oats = &intakes.entries[0];
+        assert_eq!(oats.name.as_deref(), Some("Haferflocken"));
+        assert_eq!((oats.amount, oats.unit), (Some(50.0), Some(Unit::G)));
+        assert_eq!(oats.nutrients.kcal, Some(186.0));
+        assert_eq!(oats.nutrients.protein_g, Some(6.75));
+
+        let empty = demo.intakes(today().tomorrow().unwrap()).await.unwrap();
+        assert!(empty.complete && empty.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recent_foods_rank_the_sample_and_follow_new_entries() {
+        let demo = Demo::new(today());
+        let ids = |recent: &RecentFoods| -> Vec<_> {
+            assert!(recent.complete);
+            recent.products.iter().map(|row| row.product.id).collect()
+        };
+        let all = demo.recent_foods(None).await.unwrap();
+        assert_eq!(ids(&all), [MILK, OATS, CHICKEN, BREAD, BANANA, SKYR]);
+
+        let dinner = demo.recent_foods(Some(Meal::Dinner)).await.unwrap();
+        assert_eq!(ids(&dinner), [CHICKEN, BREAD]);
+        let chicken = &dinner.products[0];
+        assert_eq!(chicken.product, demo.product(CHICKEN).await.unwrap());
+        assert_eq!((chicken.last_amount, chicken.times_logged), (300.0, 1));
+        assert_eq!(chicken.last_logged, today().yesterday().unwrap());
+
+        // Of two entries on one date, the one added later is the last.
+        let snacks = [
+            entry(1, SKYR, 150.0, today()),
+            entry(2, SKYR, 90.0, today()),
+        ];
+        demo.add(&snacks).await.unwrap();
+        let snack = demo.recent_foods(Some(Meal::Snack)).await.unwrap();
+        let skyr = &snack.products[0];
+        assert_eq!((skyr.last_amount, skyr.times_logged), (90.0, 3));
+    }
+
+    #[tokio::test]
+    async fn recent_foods_ignore_all_but_the_last_100_entries() {
+        let demo = Demo::new(today());
+        let tomorrow = today().tomorrow().unwrap();
+        let new: Vec<_> = (1..=100).map(|n| entry(n, EGG, 60.0, tomorrow)).collect();
+        demo.add(&new).await.unwrap();
+        let recent = demo.recent_foods(None).await.unwrap();
+        assert_eq!(recent.products.len(), 1);
+        assert_eq!(recent.products[0].times_logged, 100);
+        let breakfast = demo.recent_foods(Some(Meal::Breakfast)).await.unwrap();
+        assert_eq!(breakfast.products, []);
     }
 
     #[tokio::test]

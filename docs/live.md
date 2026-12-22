@@ -1,14 +1,71 @@
 # Live compatibility checklist
 
-Live compatibility has not been established. Use a dedicated test account and authorized client credentials. Keep all personal information out of public reports, logs and fixtures.
+A smoke test and a broader follow-up have passed on a single account. General live compatibility has not been established. Use a dedicated test account and a [live build](hermes.md#connect-a-real-account), or your own OAuth client. Keep all personal information out of public reports, logs and fixtures.
 
-- [ ] Start read-only. Compare the selected local day, calories, macros, water units and activity-adjusted goals with the app.
+## Smoke test
+
+An MCP test client ran an unreleased live build over stdio against one real account. Hermes was not involved, and nothing was compared with the YAZIO app. All results come from Butler's own responses and its reads of the diary.
+
+- Login worked with an email, a password and the bundled client values.
+- The daily summary loaded. Two product searches returned results after the `sex` parameter described below was added.
+- The preview appeared before the write. Declining it or letting it expire submitted nothing.
+- A confirmed snack with one item and a fractional amount was read back as `applied`. Repeating its request ID did not add a duplicate.
+- Undo asked for its own confirmation and was read back as `undone`. Calories and macros returned exactly to their earlier values. Replaying the original request afterwards did not recreate the snack.
+
+## Follow-up test
+
+An MCP test client ran a live build of commit `0ac6b8f` over local stdio with protocol 2025-11-25. It used one real account, and a human answered every form. Neither Hermes nor Claude Code was involved. Only the daily totals and targets were compared with the app. The other reads were checked against each other.
+
+- `day` matched the app's rounded calories, macros, targets and remaining values on a day without exercise. Water was returned in millilitres as expected.
+- `period` matched individual `day` reads over a week. Missing dates had null values and, like today, did not affect the summary.
+- `day` listed a product, a recipe with a fractional portion and a quick entry with only calories as complete. The quick entry was counted once in both `day` and `period`.
+- `recent_foods` worked without a filter and for each of the four meals. Sampled products matched `day`. Recipes and quick entries were left out.
+- For a product that was already logged, a new request ID led to a form with the duplicate notice, showing the exact name and amount. The form was declined, which returned `NOT_CONFIRMED` and left `day` unchanged. No duplicate was added.
+- A confirmed batch of two items with a fractional amount was `applied`, and replaying it changed nothing. A separately confirmed undo restored the day.
+- In a second run, an entry was added in the app before the undo. Only the batch was removed.
+
+## Checklist
+
+A checked item has passed on that one account, except for the client items, which name their own setup. Partly covered items are split, and the untested part stays open.
+
+### Reading
+
+- [x] Set only the account email and password. Confirm that login works with the bundled client values.
+- [x] Start read-only. Compare a day without exercise with the app, including calories, macros, targets and remaining values. Check that water is in millilitres.
+- [ ] Compare the activity-adjusted goals of a day with exercise with the app.
+- [x] Call `period` for a week and compare it with individual `day` reads.
+- [ ] Compare each day of a full `period` week with the app.
+- [x] Confirm that `period` includes a known logged date as `start`, as `end` and as the only day. Check that dates without entries are `missing` and not zeros.
+- [x] Confirm that `protein_goal_g` matches the goal on the end date, and that today is `in_progress` and not averaged.
+- [ ] Find out what `energy_goal` means in the `period` response. Compare `kcal_goal` with the app's base goal and its activity-adjusted goal.
+- [x] Call `day` with `include_entries` for a product, a recipe with a fractional portion and a quick entry with only calories. Check that `entries_complete` is true and that totals count the quick entry once.
+- [ ] Compare the names, amounts, portions and nutrients of single entries with the app.
+- [ ] Compare the nutrients of a recipe, including their per-portion basis, with an independent source such as its label.
+- [x] Call `recent_foods` without a `meal` and with each of the four. Compare sampled product IDs, last amounts and dates with `day`. Check that recipes and quick entries are left out.
+- [ ] Confirm that the list behind `recent_foods` is newest first and honors the limit of 100. Compare `times_logged` with an independent count.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
+
+### Writing
+
+- [x] Decline an addition. Check for `NOT_CONFIRMED` and an unchanged `day`.
+- [x] Request an already logged product under a new request ID. Check that the duplicate notice shows its exact name and amount, then decline so that no duplicate is added.
+- [x] Approve a small batch with a fractional amount. Check that the receipt is `applied`, which requires matching IDs, dates, meals and amounts.
+- [ ] Compare the raw entry IDs and midnight timestamps with the submitted values and the intended date.
+- [x] Replay the identical request ID. Confirm the count stays unchanged. Stop if the IDs or quantities differ.
+- [x] Approve an undo and check that `day` returns to its earlier values.
+- [x] Make an unrelated entry in the app. Approve undo and verify that the unrelated entry remains.
+
+### Clients
+
+- [x] Try the offline [Claude Code walkthrough](claude-code.md#start-with-a-synthetic-diary), confirming an addition and its undo. Passed with Claude Code 2.1.355 and the demo.
+- [x] Decline an addition in Claude Code. Check for `NOT_CONFIRMED`, unchanged demo entries and totals, and no retry. Passed with Claude Code 2.1.355 and the demo.
 - [ ] Try the offline [Hermes walkthrough](hermes.md) on your client. Verify that every amount, product, date, meal and action is visible before a decision.
-- [ ] On a test diary, enable writes and decline an addition. Check that the app did not change.
-- [ ] Approve a small batch with a fractional amount. Confirm the day, meal, amounts and original client-generated IDs survive the round trip. Check midnight timestamps against the intended date.
-- [ ] Replay the identical request ID. Confirm the count stays unchanged. Stop if the IDs or quantities differ.
-- [ ] Make an unrelated entry in the app. Approve undo and verify that the unrelated entry remains.
+- [ ] Use a live account through Claude Code.
+- [ ] Use a live account through Hermes.
 - [ ] Document pass/fail results and client versions in the [compatibility issue](https://github.com/kvnlnk/yazio-butler-mcp/issues/1). Use synthetic reproductions for fixes.
+
+## Troubleshooting
+
+Product searches always send `sex=male`, the default of the public [yazio-mcp](https://github.com/fliptheweb/yazio-mcp) client. It is a fixed search parameter. The server neither reads nor changes the sex in your profile. If YAZIO refuses a request, the error names only the HTTP status, for example `request rejected (HTTP 422)`. Include that status in reports.
 
 If a response is ambiguous, inspect the app before any further change. Do not retry under a new ID simply because the first response was lost.

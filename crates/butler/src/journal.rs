@@ -192,7 +192,10 @@ impl Journal {
             // A 2xx reply may still describe a partial batch. Verify IDs and values.
             if matches!(
                 result,
-                Err(DiaryError::Authentication | DiaryError::NotFound | DiaryError::Rejected)
+                Err(DiaryError::Authentication
+                    | DiaryError::NotFound
+                    | DiaryError::Rejected
+                    | DiaryError::RejectedStatus(_))
             ) {
                 self.record_outcome(request_id, true, &HashSet::new())?;
             }

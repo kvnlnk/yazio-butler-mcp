@@ -15,8 +15,9 @@ sequenceDiagram
         Server-->>Client: Check payload and report prior outcome
     else New request
         Server->>Diary: Resolve products and units
+        Server->>Diary: Read product entries of the date
         Server->>Client: Elicit confirmation with preview
-        Client->>User: Show date, meal, items and totals
+        Client->>User: Show date, meal, items, totals and any duplicate notice
         User-->>Client: Confirm or decline
         Client-->>Server: Form result
         alt Confirmed

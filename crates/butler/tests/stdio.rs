@@ -1,4 +1,5 @@
 //! Exercise the real executable, including the server-to-client confirmation.
+use jiff::{ToSpan, civil::Date};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -14,14 +15,17 @@ struct Client {
 impl Client {
     async fn start(approval: bool, read_only: bool) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_yazio-butler"));
-        cmd.args(["serve", "--demo"])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.env_clear().args(["serve", "--demo"]);
         if read_only {
             cmd.arg("--read-only");
         }
+        Self::connect(cmd, approval).await
+    }
+
+    async fn connect(mut cmd: Command, approval: bool) -> Self {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut c = Self { child, out };
@@ -105,6 +109,103 @@ async fn requires_confirmation_and_undo_targets_one_operation() {
 }
 
 #[tokio::test]
+async fn day_lists_entries_only_on_request() {
+    let mut c = Client::start(false, true).await;
+    let absent = c.call("day", json!({})).await["result"]["structuredContent"].clone();
+    let off = c.call("day", json!({"include_entries":false})).await;
+    assert_eq!(off["result"]["structuredContent"], absent);
+    let mut keys: Vec<_> = absent.as_object().unwrap().keys().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["consumed", "date", "goal", "remaining", "water_ml"]);
+
+    let on = c.call("day", json!({"include_entries":true})).await;
+    let mut on = on["result"]["structuredContent"].clone();
+    let on = on.as_object_mut().unwrap();
+    assert_eq!(on.remove("entries_complete"), Some(json!(true)));
+    let entries = on.remove("entries").unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 3);
+    assert_eq!(
+        entries[2],
+        json!({
+            "kind":"product","meal":"breakfast","name":"Banana",
+            "product_id":"00000000-0000-4000-8000-000000000002","unit":"g","amount":100.0,
+            "nutrients":{"kcal":89.0,"protein_g":1.1,"carbs_g":22.8,"fat_g":0.3},
+        })
+    );
+    assert_eq!(json!(on), absent);
+}
+
+/// Accepts the one expected confirmation and returns the final reply.
+async fn accept(c: &mut Client, prompt: Value) -> Value {
+    assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+    let answer = json!({"action":"accept","content":{"confirm":true}});
+    c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":answer}))
+        .await;
+    c.read().await
+}
+
+#[tokio::test]
+async fn breakfast_is_repeated_on_another_date_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let day = c.call("day", json!({"include_entries":true})).await;
+    let day = &day["result"]["structuredContent"];
+    let today: Date = day["date"].as_str().unwrap().parse().unwrap();
+    let tomorrow = today.tomorrow().unwrap();
+    let items: Vec<_> = day["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["meal"] == "breakfast")
+        .map(|entry| {
+            json!({
+                "product_id":entry["product_id"],"amount":entry["amount"],"unit":entry["unit"],
+            })
+        })
+        .collect();
+    assert_eq!(items.len(), 3);
+    let query = json!({"date":tomorrow,"include_entries":true});
+    let before = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(before["entries"], json!([]));
+
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":tomorrow,"meal":"breakfast","items":items});
+    let prompt = c.call("log_meal", args).await;
+    let result = accept(&mut c, prompt).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "applied",
+        "{result}"
+    );
+    let copied = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(copied["entries"], day["entries"]);
+    assert_eq!(copied["consumed"], day["consumed"]);
+
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let result = accept(&mut c, prompt).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "undone",
+        "{result}"
+    );
+    let after = c.call("day", query).await["result"]["structuredContent"].clone();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn demo_notices_a_product_already_in_the_meal() {
+    let mut c = Client::start(true, false).await;
+    for (meal, noticed) in [("breakfast", true), ("lunch", false)] {
+        let args = json!({"request_id":uuid::Uuid::new_v4(),"meal":meal,"items":[
+            {"product_id":"00000000-0000-4000-8000-000000000004","amount":100,"unit":"ml"}]});
+        let prompt = c.call("log_meal", args).await;
+        let message = prompt["params"]["message"].as_str().unwrap();
+        let notice = "Already logged for this date and meal: 200 ml — Milk 1.5%";
+        assert_eq!(message.contains(notice), noticed, "{message}");
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+}
+
+#[tokio::test]
 async fn unsupported_client_and_read_only_mode_cannot_write() {
     for read_only in [true, false] {
         let mut c = Client::start(false, read_only).await;
@@ -112,7 +213,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             .await;
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if read_only { 2 } else { 4 });
+        assert_eq!(tools.len(), if read_only { 4 } else { 6 });
         assert!(list.to_string().len() < 12000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
@@ -125,6 +226,133 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             "{reply}"
         );
         assert_eq!(c.total().await, before);
+    }
+}
+
+/// Starts a read-only demo in `zone` and returns its local date.
+async fn demo_in(zone: &str) -> (Client, Date) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yazio-butler"));
+    cmd.env_clear()
+        .env("BUTLER_TIMEZONE", zone)
+        .args(["serve", "--demo", "--read-only"]);
+    let mut c = Client::connect(cmd, false).await;
+    let day = c.call("day", json!({})).await;
+    let today = &day["result"]["structuredContent"]["date"];
+    let today = today.as_str().unwrap().parse().unwrap();
+    (c, today)
+}
+
+#[tokio::test]
+async fn period_reviews_a_demo_week_read_only() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "period").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let required = tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(required.contains(&json!("start")) && required.contains(&json!("end")));
+    let goal = tool["outputSchema"]["properties"]["protein_goal_g"]["description"].as_str();
+    assert!(goal.unwrap().contains("not historical"), "{tool}");
+
+    let start = today.checked_sub(6.days()).unwrap();
+    let reply = c.call("period", json!({"start":start,"end":today})).await;
+    let review = &reply["result"]["structuredContent"];
+    let statuses: Vec<_> = review["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|day| day["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            "missing",
+            "missing",
+            "logged",
+            "missing",
+            "logged",
+            "logged",
+            "in_progress"
+        ],
+        "{reply}"
+    );
+    assert_eq!(review["days"][0]["consumed"], Value::Null);
+    assert_eq!(review["days"][6]["consumed"]["kcal"], 369.0);
+    assert_eq!(review["protein_goal_g"], 125.0);
+    assert_eq!(review["summary"]["logged_days"], 3);
+    assert_eq!(review["summary"]["protein_goal_days"], 1);
+    assert!(review["summary"]["average"]["kcal"].is_f64());
+}
+
+#[tokio::test]
+async fn recent_foods_suggest_demo_dinners_read_only() {
+    let (mut c, today) = demo_in("Europe/Berlin").await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "recent_foods");
+    let tool = tool.unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("last 100 entries only"), "{tool}");
+
+    let reply = c.call("recent_foods", json!({"meal":"dinner"})).await;
+    let recent = &reply["result"]["structuredContent"];
+    assert_eq!(recent["complete"], true, "{reply}");
+    let products = recent["products"].as_array().unwrap();
+    assert_eq!(products.len(), 2);
+    // A find_food product with three more fields.
+    let found = c.call("find_food", json!({"query":"chicken"})).await;
+    let mut expected = found["result"]["structuredContent"]["products"][0].clone();
+    expected["last_amount"] = json!(300.0);
+    expected["last_logged"] = json!(today.yesterday().unwrap());
+    expected["times_logged"] = json!(1);
+    assert_eq!(products[0], expected);
+
+    let reply = c.call("recent_foods", json!({})).await;
+    let products = &reply["result"]["structuredContent"]["products"];
+    assert_eq!(products.as_array().unwrap().len(), 6, "{reply}");
+    assert_eq!(products[0]["times_logged"], 2);
+
+    for args in [json!({"meal":"brunch"}), json!({"limit":5})] {
+        let reply = c.call("recent_foods", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn period_uses_the_configured_timezone_and_rejects_invalid_ranges() {
+    // These zones are 25 hours apart, so their local dates always differ.
+    let (mut east, later) = demo_in("Pacific/Kiritimati").await;
+    let (mut west, earlier) = demo_in("Pacific/Pago_Pago").await;
+    assert!(later > earlier);
+
+    let range = json!({"start":later,"end":later});
+    let reply = east.call("period", range.clone()).await;
+    let days = &reply["result"]["structuredContent"]["days"];
+    assert_eq!(days[0]["status"], "in_progress", "{reply}");
+    let reply = west.call("period", range).await;
+    let error = &reply["result"]["structuredContent"];
+    assert_eq!(error["code"], "INVALID_PERIOD", "{reply}");
+
+    let ago = |days: i64| earlier.checked_sub(days.days()).unwrap();
+    for (start, end) in [(earlier, ago(1)), (ago(31), earlier)] {
+        let reply = west.call("period", json!({"start":start,"end":end})).await;
+        let error = &reply["result"]["structuredContent"];
+        assert_eq!(error["code"], "INVALID_PERIOD", "{reply}");
+    }
+    for args in [json!({}), json!({"start":earlier}), json!({"end":earlier})] {
+        let reply = west.call("period", args).await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{reply}"
+        );
     }
 }
 
@@ -178,4 +406,132 @@ async fn retry_is_a_status_check_even_after_undo() {
         c.call("log_meal", args).await["result"]["structuredContent"]["status"],
         "undone"
     );
+}
+
+const BUNDLED: bool = option_env!("BUTLER_DEFAULT_CLIENT_ID").is_some();
+const PASSWORD: &str = "private-password";
+const CLIENT_ID: &str = "private-id";
+const CLIENT_SECRET: &str = "private-secret";
+
+fn live() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yazio-butler"));
+    cmd.env_clear()
+        .arg("serve")
+        .env("YAZIO_USERNAME", "user@example.org")
+        .env("YAZIO_PASSWORD", PASSWORD);
+    cmd
+}
+
+fn assert_private(stderr: &str) {
+    let bundled = [
+        option_env!("BUTLER_DEFAULT_CLIENT_ID"),
+        option_env!("BUTLER_DEFAULT_CLIENT_SECRET"),
+    ];
+    for value in [PASSWORD, CLIENT_ID, CLIENT_SECRET, "user@example.org"]
+        .into_iter()
+        .chain(bundled.into_iter().flatten())
+    {
+        assert!(!stderr.contains(value), "stderr exposes a credential");
+    }
+}
+
+/// Initialization and tools/list never log in, so this makes no network request.
+async fn assert_starts_read_only(mut cmd: Command) {
+    cmd.stderr(Stdio::piped());
+    let mut c = Client::connect(cmd, true).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let mut names: Vec<_> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["day", "find_food", "period", "recent_foods"]);
+    // Closes stdin, which ends the session.
+    let output = timeout(Duration::from_secs(5), c.child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_private(&String::from_utf8(output.stderr).unwrap());
+}
+
+async fn startup_error(mut cmd: Command) -> String {
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let output = timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_private(&error);
+    error
+}
+
+#[tokio::test]
+async fn complete_override_starts_read_only() {
+    let mut cmd = live();
+    cmd.env("YAZIO_CLIENT_ID", CLIENT_ID)
+        .env("YAZIO_CLIENT_SECRET", CLIENT_SECRET);
+    assert_starts_read_only(cmd).await;
+}
+
+#[tokio::test]
+async fn email_and_password_suffice_only_with_a_bundled_client() {
+    if BUNDLED {
+        assert_starts_read_only(live()).await;
+    } else {
+        let error = startup_error(live()).await;
+        for hint in [
+            "scripts/build-live.py",
+            "YAZIO_CLIENT_ID",
+            "YAZIO_CLIENT_SECRET",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_overrides_never_fall_back_to_the_bundled_client() {
+    for (id, secret) in [
+        (Some(CLIENT_ID), None),
+        (None, Some(CLIENT_SECRET)),
+        (Some(CLIENT_ID), Some(" ")),
+        (Some(""), Some(CLIENT_SECRET)),
+        (Some(""), Some("")),
+    ] {
+        let mut cmd = live();
+        for (name, value) in [("YAZIO_CLIENT_ID", id), ("YAZIO_CLIENT_SECRET", secret)] {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
+        }
+        let error = startup_error(cmd).await;
+        assert!(
+            error.contains("Set both YAZIO_CLIENT_ID and YAZIO_CLIENT_SECRET"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn email_and_password_are_always_required() {
+    for name in ["YAZIO_USERNAME", "YAZIO_PASSWORD"] {
+        for value in [None, Some(" ")] {
+            let mut cmd = live();
+            cmd.env("YAZIO_CLIENT_ID", CLIENT_ID)
+                .env("YAZIO_CLIENT_SECRET", CLIENT_SECRET)
+                .env_remove(name);
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
+            let error = startup_error(cmd).await;
+            assert!(error.contains(&format!("Set {name}")), "{error}");
+        }
+    }
 }
