@@ -85,6 +85,9 @@ pub struct Entries {
     pub rows: Vec<Entry>,
     /// IDs of all other listed rows: quick entries and rows that could not be read.
     pub other_ids: Vec<Uuid>,
+    /// IDs of those recipes among the `rows` whose time of day is not the one [`Diary::add`] sends.
+    /// An own entry among them was changed. For rows of others the time means nothing.
+    pub retimed_ids: Vec<Uuid>,
     /// False if the diary left out the recipes or quick entries, so that some rows may be hidden.
     pub complete: bool,
 }
@@ -219,6 +222,7 @@ mod tests {
         let listed = |rows: &[&Entry], other_ids: &[u128], complete| Entries {
             rows: rows.iter().copied().cloned().collect(),
             other_ids: other_ids.iter().copied().map(Uuid::from_u128).collect(),
+            retimed_ids: Vec::new(),
             complete,
         };
         let hidden = Err(DiaryError::InvalidResponse);

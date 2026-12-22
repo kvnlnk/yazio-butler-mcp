@@ -905,6 +905,11 @@ async fn item_limits_cover_products_and_recipes_together() {
         json!({"name":"Cake","kcal":250}),
         json!({"name":"Cake","nutrients":{"kcal":250}}),
         json!({}),
+        // Values in the order of the fields are not an object.
+        json!([CHILI, 1]),
+        json!([BREAD, 1, "g"]),
+        json!([{"recipe_id":CHILI,"portions":1}]),
+        json!([]),
     ] {
         let reply = c
             .call("log_meal", args(vec![product.clone(), item.clone()]))

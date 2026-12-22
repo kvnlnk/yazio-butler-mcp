@@ -296,6 +296,7 @@ impl Diary for Demo {
         Ok(Entries {
             rows: entries.iter().filter(|e| e.date == date).cloned().collect(),
             other_ids: Vec::new(),
+            retimed_ids: Vec::new(),
             complete: true,
         })
     }

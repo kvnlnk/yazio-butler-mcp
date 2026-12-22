@@ -69,6 +69,8 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Log a product and a recipe together. Check that both are `applied` after one form, that a replay changes nothing and that one undo removes both.
 - [ ] Log a recipe that is already in the meal and check its duplicate notice.
 - [ ] Change the portions of a logged recipe in the app. Check that undo refuses to remove anything.
+- [ ] Read the raw `date` of a logged recipe. Confirm that YAZIO returns exactly the submitted `YYYY-MM-DD 00:00:00`. With any other time, Butler treats its own recipe as changed, so it is never `applied` and cannot be undone.
+- [ ] Find out whether the app can change the time of a logged recipe. If so, change it and check that undo removes nothing.
 - [ ] Log an own recipe and one that is not your own, if `day` lists such a recipe.
 - [ ] Update a journal of the previous format after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
 

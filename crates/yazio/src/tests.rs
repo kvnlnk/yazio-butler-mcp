@@ -919,9 +919,45 @@ async fn entries_returns_products_and_recipes() {
             row(portions, recipe_item(1.5), Meal::Dinner),
         ],
         other_ids: vec![],
+        retimed_ids: vec![],
         complete: true,
     };
     assert_eq!(yazio.entries(date()).await, Ok(expected));
+}
+
+/// Butler always writes midnight. Entries made in the app have other times and stay readable, but
+/// an own recipe at another time was changed. The time of a product has never been compared.
+#[tokio::test]
+async fn recipes_at_another_time_than_written_are_marked() {
+    for (time, retimed) in [
+        ("00:00:00", false),
+        ("00:00:01", true),
+        ("15:30:00", true),
+        ("23:59:59", true),
+    ] {
+        let mut portions = eaten_recipe(1.5);
+        portions["date"] = json!(format!("2026-12-17 {time}"));
+        let mut product = eaten_product(150.0);
+        product["id"] = json!(Uuid::from_u128(1));
+        product["date"] = portions["date"].clone();
+        let mut foreign = portions.clone();
+        foreign["id"] = json!(Uuid::from_u128(2));
+        foreign["date"] = json!("2026-12-17 08:15:00");
+
+        let (server, yazio) = signed_in().await;
+        let body = items(json!([product]), json!([portions, foreign]), json!([]));
+        mock_get(&server, "/user/consumed-items", body).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        let read: Vec<_> = entries.rows.iter().map(|row| row.item.clone()).collect();
+        let all = [product_item(150.0), recipe_item(1.5), recipe_item(1.5)];
+        assert_eq!(read, all, "{time}");
+        assert!(entries.other_ids.is_empty() && entries.complete);
+        let mut expected = vec![Uuid::from_u128(2)];
+        if retimed {
+            expected.insert(0, ENTRY);
+        }
+        assert_eq!(entries.retimed_ids, expected, "{time}");
+    }
 }
 
 /// Someone else's unreadable row blocks nothing, but an own one is never taken for absent.

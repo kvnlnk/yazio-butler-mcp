@@ -259,17 +259,10 @@ impl Journal {
             return Ok(record.receipt());
         }
         match read(diary, &record.entries).await {
-            Ok(found) => {
-                if found
-                    .iter()
-                    .any(|e| !record.entries.iter().any(|own| unchanged(own, e)))
-                {
-                    return Err(JournalError::EntryChanged);
-                }
-                Ok(self
-                    .record_outcome(request_id, false, &ids_of(&found))?
-                    .receipt())
-            }
+            Ok(found) => Ok(self
+                .record_outcome(request_id, false, &ids_of(&found))?
+                .receipt()),
+            Err(JournalError::EntryChanged) => Err(JournalError::EntryChanged),
             Err(_) if record.seen.is_empty() => Ok(Receipt {
                 request_id,
                 status: Status::Unconfirmed,
@@ -296,12 +289,6 @@ impl Journal {
         }
         let found = read(diary, &before.entries).await?;
         let record = self.record_outcome(request_id, false, &ids_of(&found))?;
-        if found
-            .iter()
-            .any(|now| !before.entries.iter().any(|own| unchanged(own, now)))
-        {
-            return Err(JournalError::EntryChanged);
-        }
         if record.undo == Undo::No && record.seen.is_empty() {
             return Ok(record.receipt());
         }
@@ -571,15 +558,24 @@ fn same_content(known: &[Entry], asked: &[Entry]) -> bool {
 }
 
 /// Reads which of `own` entries are in the diary right now, matched by ID. Fails if any of them
-/// could be there without being readable.
-async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, DiaryError> {
+/// could be there without being readable, or was changed. So whatever is returned can be recorded
+/// as seen and removed.
+async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, JournalError> {
     let ids = ids_of(own);
     let dates: BTreeSet<_> = own.iter().map(|e| e.date).collect();
     let mut found = Vec::new();
+    let mut changed = false;
     for date in dates {
         let listed = diary.entries(date).await?;
         listed.verify(own.iter().filter(|e| e.date == date))?;
-        found.extend(listed.rows.into_iter().filter(|e| ids.contains(&e.id)));
+        for now in listed.rows.into_iter().filter(|e| ids.contains(&e.id)) {
+            changed |=
+                listed.retimed_ids.contains(&now.id) || !own.iter().any(|own| unchanged(own, &now));
+            found.push(now);
+        }
+    }
+    if changed {
+        return Err(JournalError::EntryChanged);
     }
     Ok(found)
 }

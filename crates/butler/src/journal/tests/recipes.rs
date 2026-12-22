@@ -182,6 +182,60 @@ async fn undo_of_a_mixed_meal_leaves_everything_if_an_entry_changed() {
     assert_eq!(undo.status, Status::Undone);
 }
 
+/// An undo that finds a changed entry must not vouch for the original one.
+#[tokio::test]
+async fn undo_of_an_open_write_never_records_a_changed_entry_as_seen() {
+    let (journal, diary) = (Journal::memory().unwrap(), Fake::new());
+    let (id, entries) = (Uuid::new_v4(), vec![portions(1, 1.5, 1)]);
+    *diary.read_error.lock().unwrap() = Some(DiaryError::Unavailable);
+    let blind = journal.submit(&diary, id, &entries).await.unwrap();
+    assert_eq!(blind.status, Status::Unconfirmed);
+    *diary.read_error.lock().unwrap() = None;
+
+    set_amount(&mut diary.stored.lock().unwrap()[0], 2.0);
+    let changed = Err(JournalError::EntryChanged);
+    for _ in 0..2 {
+        assert_eq!(journal.undo(&diary, id).await, changed);
+        assert_eq!(journal.submit(&diary, id, &entries).await, changed);
+    }
+    // Not even an unreadable diary turns this into a success.
+    *diary.read_error.lock().unwrap() = Some(DiaryError::Unavailable);
+    let blind = journal.submit(&diary, id, &entries).await.unwrap();
+    assert_eq!(blind.status, Status::Unconfirmed);
+    assert_eq!((diary.adds(), diary.removed().len()), (1, 0));
+    assert_eq!(diary.stored().len(), 1);
+}
+
+#[tokio::test]
+async fn an_own_recipe_at_another_time_is_neither_applied_nor_removed() {
+    let changed = Err(JournalError::EntryChanged);
+    let (journal, diary) = (Journal::memory().unwrap(), Fake::new());
+    let (id, entries) = (Uuid::new_v4(), mixed());
+    *diary.retimed.lock().unwrap() = vec![entries[2].id];
+    for _ in 0..2 {
+        assert_eq!(journal.submit(&diary, id, &entries).await, changed);
+        assert_eq!(journal.undo(&diary, id).await, changed);
+    }
+    assert_eq!((diary.adds(), diary.removed().len()), (1, 0));
+
+    // The same applies to an entry that was moved after it had been observed.
+    diary.retimed.lock().unwrap().clear();
+    let seen = journal.submit(&diary, id, &entries).await.unwrap();
+    assert_eq!(seen.status, Status::Applied);
+    *diary.retimed.lock().unwrap() = vec![entries[2].id];
+    assert_eq!(journal.undo(&diary, id).await, changed);
+    assert!(diary.removed().is_empty());
+    assert_eq!(diary.stored(), entries);
+
+    // Rows of others can have any time.
+    let foreign = portions(2, 1.5, 1);
+    *diary.retimed.lock().unwrap() = vec![foreign.id];
+    diary.stored.lock().unwrap().push(foreign.clone());
+    let undo = journal.undo(&diary, id).await.unwrap();
+    assert_eq!(undo.status, Status::Undone);
+    assert_eq!(diary.stored(), [foreign]);
+}
+
 #[tokio::test]
 async fn unreadable_rows_of_others_block_neither_logging_nor_undo() {
     let diary = Fake::new();

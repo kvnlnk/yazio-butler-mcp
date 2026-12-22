@@ -42,6 +42,8 @@ struct Fake {
     hold: AtomicBool,
     /// Listed by ID only, whether stored or not.
     unreadable: Mutex<Vec<Uuid>>,
+    /// Stored recipes that are not at the time they were written with.
+    retimed: Mutex<Vec<Uuid>>,
     /// While set, the lists of recipes and quick entries are missing.
     incomplete: AtomicBool,
 }
@@ -57,6 +59,7 @@ impl Fake {
             read_error: Mutex::default(),
             hold: AtomicBool::new(false),
             unreadable: Mutex::default(),
+            retimed: Mutex::default(),
             incomplete: AtomicBool::new(false),
         }
     }
@@ -123,6 +126,7 @@ impl Diary for Fake {
                 .filter(|e| e.date == date && !hidden(e))
                 .collect(),
             other_ids,
+            retimed_ids: self.retimed.lock().unwrap().clone(),
             complete,
         })
     }

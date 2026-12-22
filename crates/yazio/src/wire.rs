@@ -325,6 +325,7 @@ impl ConsumedItems {
             .map(|item| item.into_entry(date))
             .collect::<Result<Vec<_>, _>>()?;
         let mut other_ids = Vec::new();
+        let mut retimed_ids = Vec::new();
         let mut complete = true;
         let mut read = |list: Value, parse: fn(&Value, Date) -> Option<Entry>| {
             let Value::Array(items) = list else {
@@ -333,7 +334,12 @@ impl ConsumedItems {
             };
             for item in items {
                 match parse(&item, date) {
-                    Some(entry) => rows.push(entry),
+                    Some(entry) => {
+                        if item["date"] != written_at(date) {
+                            retimed_ids.push(entry.id);
+                        }
+                        rows.push(entry);
+                    }
                     // Without a UUID the row cannot be one of ours.
                     None => other_ids.extend(Uuid::deserialize(&item["id"]).ok()),
                 }
@@ -348,6 +354,7 @@ impl ConsumedItems {
         Ok(Entries {
             rows,
             other_ids,
+            retimed_ids,
             complete,
         })
     }
@@ -383,6 +390,11 @@ impl ConsumedRecipe {
     }
 }
 
+/// Local wall-clock time of every new entry. [`Entry`] has no time of day, so it is midnight.
+fn written_at(date: Date) -> String {
+    format!("{date} 00:00:00")
+}
+
 fn is_on(date_time: &str, date: Date) -> bool {
     DateTime::strptime(DATE_TIME, date_time).is_ok_and(|at| at.date() == date)
 }
@@ -409,7 +421,6 @@ struct NewRecipePortion {
 struct NewProduct {
     id: Uuid,
     product_id: Uuid,
-    /// Local wall-clock time. [`Entry`] has no time of day, so this is always midnight.
     date: String,
     daytime: Meal,
     amount: f64,
@@ -427,7 +438,7 @@ impl NewItems {
             simple_products: [],
         };
         for entry in entries {
-            let date = format!("{} 00:00:00", entry.date);
+            let date = written_at(entry.date);
             match entry.item {
                 Item::Product { product_id, amount } => new.products.push(NewProduct {
                     id: entry.id,

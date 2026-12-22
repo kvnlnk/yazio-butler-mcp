@@ -1,6 +1,8 @@
 //! Validate all quantities and build a preview from the exact records to be sent.
 use crate::{Diary, DiaryError, Entry, Item, Meal, Product, Recipe, Unit};
 use jiff::civil::Date;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use std::{fmt, marker::PhantomData};
 use uuid::Uuid;
 
 /// Never both. Quick entries are not accepted yet.
@@ -10,8 +12,33 @@ use uuid::Uuid;
     expecting = "each item needs exactly product_id, amount and unit, or recipe_id and portions"
 )]
 pub enum Portion {
+    #[serde(deserialize_with = "object")]
     Product(ProductPortion),
+    #[serde(deserialize_with = "object")]
     Recipe(RecipePortion),
+}
+
+/// Derived structs also accept their values as an array, which the input schema does not allow.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]

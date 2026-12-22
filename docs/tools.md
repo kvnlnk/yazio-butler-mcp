@@ -164,6 +164,8 @@ The notice never blocks the addition. It ignores quick entries and recipe rows t
 
 A recipe or quick entry that you did not log with Butler may be unreadable without blocking `log_meal` or `undo`. If a row with the ID of one of Butler's own entries cannot be read, whatever its kind, Butler reports an error or an unconfirmed status. It never concludes that the entry is gone. A row without a valid ID cannot be matched to anything and is ignored. An unreadable product row still fails the whole read.
 
+Butler writes every entry at midnight. If one of its recipes is found at another time of day, it counts as changed, like one with other portions. The call then returns `JOURNAL_ERROR`, and nothing is confirmed or removed. The time of products is not compared.
+
 ## Errors
 
 Failed calls return a `code` and usually a `message`. Uncertain writes return a [receipt status](#receipts) instead.

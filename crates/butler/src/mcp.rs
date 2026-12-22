@@ -636,6 +636,8 @@ mod tests {
     struct Recorder {
         /// While set, the list of recipes is missing.
         incomplete: AtomicBool,
+        /// Stored recipes at another time than midnight.
+        retimed: Mutex<Vec<Uuid>>,
         stored: Mutex<Vec<Entry>>,
         read_error: Mutex<Option<DiaryError>>,
         reads: Mutex<Vec<Date>>,
@@ -681,6 +683,7 @@ mod tests {
             Ok(Entries {
                 rows: stored.iter().filter(|e| e.date == date).cloned().collect(),
                 other_ids: vec![Uuid::from_u128(0x99)],
+                retimed_ids: self.retimed.lock().unwrap().clone(),
                 complete: !self.incomplete.load(SeqCst),
             })
         }
@@ -880,6 +883,30 @@ mod tests {
         for entry in &adds[0] {
             assert_eq!((entry.meal, entry.date), (Meal::Lunch, january(14)));
         }
+    }
+
+    /// Recipes logged in the app have a time of day, which must not hide them from the notice.
+    #[tokio::test]
+    async fn recipes_of_others_are_noticed_at_any_time_of_day() {
+        let diary = Arc::new(Recorder::default());
+        let mut foreign = eaten(SKYR, 1., Meal::Lunch, 14);
+        foreign.item = Item::Recipe {
+            recipe_id: SKYR,
+            portions: 0.5,
+        };
+        *diary.retimed.lock().unwrap() = vec![foreign.id];
+        *diary.stored.lock().unwrap() = vec![foreign];
+        let mut client = Client::connect(diary.clone()).await;
+        let mut args = backfill();
+        args["items"] = json!([{"recipe_id": SKYR, "portions": 1}]);
+        let form = client.call("log_meal", &args).await;
+        let notice = "\nAlready logged for this date and meal: \
+            0.5 recipe portions — ChilibConfirm/b";
+        let message = form["params"]["message"].as_str().unwrap();
+        assert!(message.ends_with(notice), "{message}");
+        let result = client.accept(&form).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
     }
 
     #[tokio::test]
