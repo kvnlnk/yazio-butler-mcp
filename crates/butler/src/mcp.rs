@@ -1,5 +1,5 @@
 //! MCP transport. The model cannot supply or override the confirmation result.
-use crate::journal::{Journal, JournalError, Receipt, Status};
+use crate::journal::{Journal, JournalError, Operation, Receipt, Status};
 use butler_core::{
     Day, Diary, DiaryError, Meal, Nutrition, Product,
     exercise::Exercises,
@@ -8,6 +8,7 @@ use butler_core::{
     preview::{self, Details, Portion, PreviewError},
     recent::RecentFoods,
     saved::{SavedFoods, SavedKind},
+    track,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rmcp::{
@@ -91,6 +92,23 @@ struct LogMeal {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("oneOf" = [{"required":["weight"]}, {"required":["training"]}]))]
+struct Track {
+    /// Fresh UUID per intent. Reuse unchanged on retries.
+    request_id: Uuid,
+    /// Today at the latest.
+    #[schemars(with = "Option<String>", extend("format" = "date"))]
+    #[serde(default, deserialize_with = "track::date")]
+    date: Option<Date>,
+    #[serde(default, deserialize_with = "track::given")]
+    #[schemars(with = "track::WeightInput")]
+    weight: Option<track::WeightInput>,
+    #[serde(default, deserialize_with = "track::given")]
+    #[schemars(with = "track::TrainingInput")]
+    training: Option<track::TrainingInput>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Undo {
     request_id: Uuid,
 }
@@ -140,6 +158,8 @@ enum Failure {
     #[error(transparent)]
     Invalid(#[from] PreviewError),
     #[error(transparent)]
+    Measurement(#[from] track::TrackError),
+    #[error(transparent)]
     Period(#[from] PeriodError),
     #[error(transparent)]
     Journal(#[from] JournalError),
@@ -170,6 +190,7 @@ fn respond(value: Result<impl Serialize, Failure>) -> CallToolResult {
                 | Failure::Invalid(PreviewError::Diary(_))
                 | Failure::Period(PeriodError::Diary(_)) => "DIARY_ERROR",
                 Failure::Invalid(_) => "INVALID_MEAL",
+                Failure::Measurement(_) => "INVALID_MEASUREMENT",
                 Failure::Period(_) => "INVALID_PERIOD",
                 Failure::Journal(_) => "JOURNAL_ERROR",
             };
@@ -212,6 +233,7 @@ impl Butler {
         let mut tool_router = Self::tool_router();
         if journal.is_none() {
             tool_router.remove_route("log_meal");
+            tool_router.remove_route("track");
             tool_router.remove_route("undo");
         }
         Self {
@@ -290,7 +312,17 @@ impl Butler {
         report(self.log(q, &ctx).await)
     }
 
-    /// Remove only entries created by a previous log_meal request, after a new confirmation.
+    /// Record one weight or training after confirmation. Ask for missing training kcal. Never estimate them.
+    #[tool(annotations(read_only_hint=false,destructive_hint=false),output_schema=schema_for_output::<Receipt>())]
+    async fn track(
+        &self,
+        Parameters(q): Parameters<Track>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        report(self.record(q, &ctx).await)
+    }
+
+    /// Remove unchanged entries from log_meal or track after a new confirmation.
     #[tool(annotations(read_only_hint=false,destructive_hint=true),output_schema=schema_for_output::<Receipt>())]
     async fn undo(
         &self,
@@ -350,21 +382,63 @@ impl Butler {
         // Without the lists of recipes and quick entries, neither the notice nor the read-back would be reliable.
         existing.verify(resolved.iter().map(|(entry, _)| entry))?;
         let preview = preview::describe_addition(&resolved, &existing.rows)?;
-        self.confirm(ctx, "Add", preview).await?;
+        self.confirm(ctx, "Add these items", preview).await?;
         let entries: Vec<_> = resolved.into_iter().map(|(entry, _)| entry).collect();
         Ok(journal.submit(diary, q.request_id, &entries).await?)
+    }
+
+    async fn record(&self, q: Track, ctx: &RequestContext<RoleServer>) -> Result<Receipt, Failure> {
+        let journal = self.journal.as_ref().ok_or(Failure::ReadOnly)?;
+        let diary = self.diary.as_ref();
+        let value = track::value(q.weight, q.training)?;
+        // Replays keep the original timestamp, even if the date was omitted and today has changed.
+        match journal.operation(q.request_id) {
+            Ok(Operation::Measurement(own))
+                if own.value == value && q.date.is_none_or(|date| date == own.at.date()) =>
+            {
+                return Ok(journal.reconcile(diary, q.request_id).await?);
+            }
+            Ok(_) => return Err(JournalError::Conflict.into()),
+            Err(JournalError::UnknownRequest) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let now = Timestamp::now()
+            .to_zoned_datetime(self.zone.clone())
+            .datetime();
+        let at = track::time(now, q.date)?;
+        let kind = value.kind();
+        let measurement = track::Measurement {
+            id: Uuid::new_v4(),
+            at,
+            value,
+        };
+        let existing = diary.measurements(kind, at.date()).await?;
+        let preview = track::describe_addition(&measurement, &existing)?;
+        self.confirm(ctx, &format!("Record this {}", kind.name()), preview)
+            .await?;
+        Ok(journal
+            .submit_measurement(diary, q.request_id, &measurement)
+            .await?)
     }
 
     async fn revert(&self, id: Uuid, ctx: &RequestContext<RoleServer>) -> Result<Receipt, Failure> {
         let journal = self.journal.as_ref().ok_or(Failure::ReadOnly)?;
         let diary = self.diary.as_ref();
-        let mut resolved = vec![];
-        for entry in journal.undo_entries(id)? {
-            let details = Details::load(diary, &entry.item).await?;
-            resolved.push((entry, details));
+        match journal.operation(id)? {
+            Operation::Meal(entries) => {
+                let mut resolved = vec![];
+                for entry in entries {
+                    let details = Details::load(diary, &entry.item).await?;
+                    resolved.push((entry, details));
+                }
+                self.confirm(ctx, "Remove these items", preview::describe(&resolved)?)
+                    .await?;
+            }
+            Operation::Measurement(own) => {
+                let action = format!("Remove this {}", own.value.kind().name());
+                self.confirm(ctx, &action, track::describe(&own)?).await?;
+            }
         }
-        self.confirm(ctx, "Remove", preview::describe(&resolved)?)
-            .await?;
         Ok(journal.undo(diary, id).await?)
     }
 
@@ -382,7 +456,7 @@ impl Butler {
             return Err(Failure::Unsupported);
         }
         let target = if self.demo { "offline demo" } else { "YAZIO" };
-        let message = format!("{action} these items ({target})?\n{preview}");
+        let message = format!("{action} ({target})?\n{preview}");
         let requested_schema = ElicitationSchema::builder()
             .required_bool_property("confirm", |b| b.description("Confirm this exact change?"))
             .build()
@@ -429,6 +503,7 @@ mod tests {
         DayTotals, Entries, Entry, Item, Recipe, Unit, Weighing,
         exercise::{Activity, Exercise},
         intake::Intakes,
+        track::{Kind, Measurement, Measurements},
     };
     use rmcp::ServiceExt;
     use serde_json::Value;
@@ -490,6 +565,15 @@ mod tests {
             Err(DiaryError::Authentication)
         }
         async fn add(&self, _: &[Entry]) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn measurements(&self, _: Kind, _: Date) -> Result<Measurements, DiaryError> {
+            unreachable!()
+        }
+        async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn erase(&self, _: Kind, _: Uuid) -> Result<(), DiaryError> {
             unreachable!()
         }
         async fn remove(&self, _: &[Uuid]) -> Result<(), DiaryError> {
@@ -711,6 +795,26 @@ mod tests {
             self.adds.lock().unwrap().push(entries.to_vec());
             self.stored.lock().unwrap().extend_from_slice(entries);
             Ok(())
+        }
+        async fn measurements(&self, _: Kind, date: Date) -> Result<Measurements, DiaryError> {
+            self.reads.lock().unwrap().push(date);
+            if let Some(error) = *self.read_error.lock().unwrap() {
+                return Err(error);
+            }
+            Ok(Measurements {
+                unreadable: if self.incomplete.load(SeqCst) {
+                    vec![None]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            })
+        }
+        async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn erase(&self, _: Kind, _: Uuid) -> Result<(), DiaryError> {
+            unreachable!()
         }
         async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError> {
             let mut stored = self.stored.lock().unwrap();
@@ -1017,6 +1121,31 @@ mod tests {
             let form = client.call("log_meal", &args).await;
             assert_eq!(form["params"]["message"], PLAIN);
             assert_eq!(diary.adds.lock().unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_incomplete_measurement_read_prevents_the_form_and_write() {
+        for mut args in [
+            json!({"weight":{"kg":80}}),
+            json!({"training":{"name":"Rowing","minutes":30,"kcal":200}}),
+        ] {
+            args["request_id"] = json!(Uuid::new_v4());
+            let diary = Arc::new(Recorder::default());
+            let mut client = Client::connect(diary.clone()).await;
+            for error in [Some(DiaryError::Unavailable), None] {
+                *diary.read_error.lock().unwrap() = error;
+                diary.incomplete.store(error.is_none(), SeqCst);
+                let reply = client.call("track", &args).await;
+                assert_eq!(
+                    reply["result"]["structuredContent"]["code"], "DIARY_ERROR",
+                    "{reply}"
+                );
+            }
+            diary.incomplete.store(false, SeqCst);
+            let form = client.call("track", &args).await;
+            assert_eq!(form["method"], "elicitation/create", "{form}");
+            assert_eq!(diary.reads.lock().unwrap().len(), 3);
         }
     }
 }

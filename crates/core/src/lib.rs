@@ -8,6 +8,7 @@ use exercise::Exercises;
 use intake::Intakes;
 use recent::RecentFoods;
 use saved::{SavedFoods, SavedKind};
+use track::{Kind, Measurement, Measurements};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -184,6 +185,12 @@ pub trait Diary: Send + Sync {
     ) -> Result<SavedFoods, DiaryError>;
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError>;
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
+    /// One date's weights or trainings for writes and undo. Fails if they cannot be listed. Use
+    /// [`Measurements::verify`] before concluding that an own measurement is absent.
+    async fn measurements(&self, kind: Kind, date: Date) -> Result<Measurements, DiaryError>;
+    async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError>;
+    /// Removes one measurement of this kind.
+    async fn erase(&self, kind: Kind, id: Uuid) -> Result<(), DiaryError>;
 }
 pub mod demo;
 pub mod exercise;
@@ -193,6 +200,7 @@ pub mod preview;
 pub mod quick;
 pub mod recent;
 pub mod saved;
+pub mod track;
 
 #[cfg(test)]
 mod tests {

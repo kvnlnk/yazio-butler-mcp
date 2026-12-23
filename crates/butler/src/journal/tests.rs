@@ -10,12 +10,14 @@ use butler_core::{
     intake::Intakes,
     recent::RecentFoods,
     saved::{SavedFoods, SavedKind},
+    track::{Kind, Measurements},
 };
 use jiff::civil::Date;
 use tempfile::TempDir;
 
 use super::*;
 
+mod measurements;
 mod quick;
 mod recipes;
 mod upgrade;
@@ -34,6 +36,7 @@ const OK: Script = Script {
 
 struct Fake {
     stored: Mutex<Vec<Entry>>,
+    measured: Mutex<Vec<Measurement>>,
     adds: Mutex<usize>,
     removed: Mutex<Vec<Vec<Uuid>>>,
     on_add: Mutex<Script>,
@@ -53,6 +56,7 @@ impl Fake {
     fn new() -> Self {
         Self {
             stored: Mutex::default(),
+            measured: Mutex::default(),
             adds: Mutex::default(),
             removed: Mutex::default(),
             on_add: Mutex::new(OK),
@@ -161,6 +165,40 @@ impl Diary for Fake {
             .lock()
             .unwrap()
             .retain(|e| !gone.contains(&&e.id));
+        self.wait().await;
+        script.result
+    }
+    async fn measurements(&self, kind: Kind, date: Date) -> Result<Measurements, DiaryError> {
+        if let Some(error) = *self.read_error.lock().unwrap() {
+            return Err(error);
+        }
+        let other_ids = self.unreadable.lock().unwrap().clone();
+        let mut rows = self.measured.lock().unwrap().clone();
+        rows.retain(|row| {
+            row.value.kind() == kind && row.at.date() == date && !other_ids.contains(&row.id)
+        });
+        Ok(Measurements {
+            rows,
+            unreadable: other_ids.into_iter().map(Some).collect(),
+            ..Measurements::default()
+        })
+    }
+    async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError> {
+        *self.adds.lock().unwrap() += 1;
+        let script = *self.on_add.lock().unwrap();
+        if script.effective > 0 {
+            self.measured.lock().unwrap().push(measurement.clone());
+        }
+        self.wait().await;
+        script.result
+    }
+    async fn erase(&self, kind: Kind, id: Uuid) -> Result<(), DiaryError> {
+        self.removed.lock().unwrap().push(vec![id]);
+        let script = *self.on_remove.lock().unwrap();
+        if script.effective > 0 {
+            let is_gone = |row: &Measurement| row.id == id && row.value.kind() == kind;
+            self.measured.lock().unwrap().retain(|row| !is_gone(row));
+        }
         self.wait().await;
         script.result
     }

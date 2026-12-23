@@ -36,11 +36,12 @@ sequenceDiagram
 
 - A subprocess keeps credentials on the same host as the MCP client. There is no remote authentication service.
 - An entry is a product with an amount, a recipe with portions or a quick entry with a name and its own values, never a mix.
-- The name of a quick entry is the only text that a model can put into the diary. It is cleaned once, before the preview, and the form, the journal and both diaries refuse any other form of it. What the user confirms is therefore what is sent.
+- A model can supply text for quick entry and training names. Butler cleans each name before the preview. The form, the journal and both diaries require the cleaned name. What the user confirms is therefore what is sent.
 - Reading back a quick entry compares only what was sent. Macros added by the diary are not a change, while a missing sent value is.
 - The diary reports the IDs of rows that it cannot read. If one of them belongs to Butler, reading has failed. Taking it for absent could turn a failed undo into a success.
 - The journal upgrades itself in one transaction and reads its version under the write lock. Parallel starts therefore upgrade it once, and a failure leaves the old version.
 - Domain amounts use the product base unit, and recipes count in portions. Conversion from the API nutrient basis happens in the adapter. Totals retain full precision until display.
 - Only a successful form response with an explicit positive answer authorizes a change. The server trusts the client to deliver the human response. Each new confirmation is scoped to the resolved request held in that call.
+- `track` shares the request table with `log_meal`. Each reservation stores either food entries or one measurement. For measurements the local time is fixed before the form, and only the original timestamp is used on replay and undo. The schema reserves room for daily totals before and after a possible future water update without a diary ID. There is no tool to write water.
 - A SQLite transaction reserves the operation before network I/O. A crash between reservation and transmission can leave an unresolved request. This is preferable to automatically adding another meal.
 - Remote operations lack a cross-system transaction. A lost response, delayed reads, reassigned IDs and edits in the app can limit reconciliation. Undo checks the original dates and values. The API may change between the read and deletion.

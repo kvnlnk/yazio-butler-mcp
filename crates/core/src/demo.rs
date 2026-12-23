@@ -11,6 +11,7 @@ use crate::exercise::{Activity, Exercise, Exercises};
 use crate::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use crate::recent::{Logged, MAX_ENTRIES, RecentFood, RecentFoods, rank};
 use crate::saved::{NameFilter, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
+use crate::track::{Kind, Measurement, Measurements, Value};
 use crate::{
     Day, DayTotals, Diary, DiaryError, Entries, Entry, Item, Meal, Nutrition, Product, Recipe,
     Unit, Weighing, quick,
@@ -46,11 +47,11 @@ const SAMPLE: [(i64, Meal, Uuid, f64); 10] = [
 /// Days before today, hour and kilograms. Two are on one day, and the order is mixed on purpose.
 const WEIGHTS: [(i64, i8, f64); 4] = [(1, 7, 79.75), (4, 20, 81.0), (4, 7, 80.25), (6, 7, 80.5)];
 
-/// Days before today, name, minutes and kcal.
-const TRAININGS: [(i64, &str, f64, f64); 3] = [
-    (0, "Cycling", 30.0, 240.0),
-    (0, "Gardening", 45.0, 180.0),
-    (1, "Running", 40.0, 420.0),
+/// Days before today, hour, name, minutes and kcal.
+const TRAININGS: [(i64, i8, &str, f64, f64); 3] = [
+    (0, 7, "Cycling", 30.0, 240.0),
+    (0, 8, "Gardening", 45.0, 180.0),
+    (1, 8, "Running", 40.0, 420.0),
 ];
 
 /// Recorded today only.
@@ -111,7 +112,7 @@ pub struct Demo {
     today: Date,
     foods: Vec<Food>,
     entries: Mutex<Vec<Entry>>,
-    weighings: Vec<Weighing>,
+    measurements: Mutex<Vec<Measurement>>,
 }
 
 impl Demo {
@@ -127,13 +128,28 @@ impl Demo {
                 })
             })
             .collect();
-        let weighings = WEIGHTS
+        let weights = WEIGHTS
             .into_iter()
-            .filter_map(|(days_ago, hour, kg)| {
+            .map(|(days_ago, hour, kg)| (days_ago, hour, Value::Weight { kg }));
+        let trainings = TRAININGS
+            .into_iter()
+            .map(|(days_ago, hour, name, minutes, kcal)| {
+                let name = name.to_owned();
+                let value = Value::Training {
+                    name,
+                    minutes,
+                    kcal,
+                };
+                (days_ago, hour, value)
+            });
+        let measurements = (0x301..)
+            .zip(weights.chain(trainings))
+            .filter_map(|(n, (days_ago, hour, value))| {
                 let date = today.checked_sub(days_ago.days()).ok()?;
-                Some(Weighing {
+                Some(Measurement {
+                    id: fixture_id(n),
                     at: date.at(hour, 0, 0, 0),
-                    kg,
+                    value,
                 })
             })
             .collect();
@@ -141,7 +157,7 @@ impl Demo {
             today,
             foods: catalogue(),
             entries: Mutex::new(entries),
-            weighings,
+            measurements: Mutex::new(measurements),
         }
     }
 
@@ -217,6 +233,12 @@ impl Demo {
     fn lock(&self) -> Result<MutexGuard<'_, Vec<Entry>>, DiaryError> {
         self.entries.lock().map_err(|_| DiaryError::Unavailable)
     }
+
+    fn lock_measurements(&self) -> Result<MutexGuard<'_, Vec<Measurement>>, DiaryError> {
+        self.measurements
+            .lock()
+            .map_err(|_| DiaryError::Unavailable)
+    }
 }
 
 #[async_trait]
@@ -258,8 +280,14 @@ impl Diary for Demo {
     }
 
     async fn weighings(&self, start: Date, end: Date) -> Result<Vec<Weighing>, DiaryError> {
-        let inside = |row: &&Weighing| (start..=end).contains(&row.at.date());
-        Ok(self.weighings.iter().filter(inside).copied().collect())
+        let measurements = self.lock_measurements()?;
+        let weighings = measurements.iter().filter_map(|row| match row.value {
+            Value::Weight { kg } => Some(Weighing { at: row.at, kg }),
+            Value::Training { .. } => None,
+        });
+        Ok(weighings
+            .filter(|row| (start..=end).contains(&row.at.date()))
+            .collect())
     }
 
     /// Every query word must start a word of the name or an alias.
@@ -320,17 +348,21 @@ impl Diary for Demo {
     }
 
     async fn exercises(&self, date: Date) -> Result<Exercises, DiaryError> {
-        let is_date = |days_ago: i64| {
-            let day = self.today.checked_sub(days_ago.days());
-            day.is_ok_and(|day| day == date)
-        };
-        let trainings = TRAININGS
+        let listed = self.measurements(Kind::Training, date).await?;
+        let trainings = listed
+            .rows
             .into_iter()
-            .filter(|(days_ago, ..)| is_date(*days_ago))
-            .map(|(_, name, minutes, kcal)| Exercise {
-                name: name.to_owned(),
-                minutes,
-                kcal,
+            .filter_map(|row| match row.value {
+                Value::Training {
+                    name,
+                    minutes,
+                    kcal,
+                } => Some(Exercise {
+                    name,
+                    minutes,
+                    kcal,
+                }),
+                Value::Weight { .. } => None,
             })
             .collect();
         Ok(Exercises {
@@ -435,6 +467,34 @@ impl Diary for Demo {
             return Err(DiaryError::Rejected);
         }
         stored.retain(|e| !ids.contains(&e.id));
+        Ok(())
+    }
+
+    async fn measurements(&self, kind: Kind, date: Date) -> Result<Measurements, DiaryError> {
+        let stored = self.lock_measurements()?;
+        let listed = |row: &&Measurement| row.value.kind() == kind && row.at.date() == date;
+        Ok(Measurements {
+            rows: stored.iter().filter(listed).cloned().collect(),
+            ..Measurements::default()
+        })
+    }
+
+    async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError> {
+        let mut stored = self.lock_measurements()?;
+        if !measurement.is_valid() || stored.iter().any(|row| row.id == measurement.id) {
+            return Err(DiaryError::Rejected);
+        }
+        stored.push(measurement.clone());
+        Ok(())
+    }
+
+    async fn erase(&self, kind: Kind, id: Uuid) -> Result<(), DiaryError> {
+        let mut stored = self.lock_measurements()?;
+        let position = stored
+            .iter()
+            .position(|row| row.id == id && row.value.kind() == kind)
+            .ok_or(DiaryError::Rejected)?;
+        stored.remove(position);
         Ok(())
     }
 }
@@ -736,6 +796,55 @@ mod tests {
         );
         demo.remove(&[batch[0].id]).await.unwrap();
         assert_eq!(demo.entries(tomorrow).await.unwrap().rows, batch[1..]);
+    }
+
+    #[tokio::test]
+    async fn measurements_are_recorded_listed_and_erased_by_kind() {
+        let demo = Demo::new(today());
+        let weight = Measurement {
+            id: Uuid::from_u128(1),
+            at: today().at(12, 0, 0, 0),
+            value: Value::Weight { kg: 80.0 },
+        };
+        let training = Measurement {
+            id: Uuid::from_u128(2),
+            value: Value::Training {
+                name: "Rowing".into(),
+                minutes: 30.0,
+                kcal: 200.0,
+            },
+            ..weight.clone()
+        };
+        let list = async |kind| demo.measurements(kind, today()).await.unwrap();
+        let before = (list(Kind::Weight).await, list(Kind::Training).await);
+        assert_eq!((before.0.rows.len(), before.1.rows.len()), (0, 2));
+
+        demo.record(&weight).await.unwrap();
+        demo.record(&training).await.unwrap();
+        assert_eq!(list(Kind::Weight).await.rows, std::slice::from_ref(&weight));
+        assert_eq!(list(Kind::Training).await.rows[2], training);
+        let weighed = demo.weighings(today(), today()).await.unwrap();
+        assert_eq!((weighed.len(), weighed[0].kg), (1, 80.0));
+        let shown = demo.exercises(today()).await.unwrap().trainings;
+        assert_eq!((shown.len(), shown[2].name.as_str()), (3, "Rowing"));
+
+        let invalid = Measurement {
+            id: Uuid::from_u128(3),
+            value: Value::Weight { kg: 0.0 },
+            ..weight.clone()
+        };
+        let rejected = Err(DiaryError::Rejected);
+        for bad in [&weight, &invalid] {
+            assert_eq!(demo.record(bad).await, rejected);
+        }
+        assert_eq!(demo.erase(Kind::Training, weight.id).await, rejected);
+        assert_eq!(demo.erase(Kind::Weight, invalid.id).await, rejected);
+        demo.erase(Kind::Weight, weight.id).await.unwrap();
+        demo.erase(Kind::Training, training.id).await.unwrap();
+        assert_eq!(
+            (list(Kind::Weight).await, list(Kind::Training).await),
+            before
+        );
     }
 
     #[tokio::test]

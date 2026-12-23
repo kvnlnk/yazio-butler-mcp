@@ -12,7 +12,7 @@ claude mcp add yazio -- /absolute/path/to/yazio-butler serve --demo
 
 Everything after `--` is the command that Claude Code starts. By default the registration applies only to you and the current project directory. Add `--scope user` before `yazio` to use it in every directory.
 
-Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected with seven tools. Then try the following.
+Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected with eight tools. Then try the following.
 
 1. Ask for today's totals. The sample diary starts at 369 kcal.
 2. Ask to log 150 g of Skyr Natur as a snack. Decline Butler's form and check that the total is still 369 kcal.
@@ -21,7 +21,7 @@ Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected w
 
 To confirm a form, select `confirm`, press Space to set it and then choose **Accept**. The field is required, so Claude Code shows a validation message if you leave it unset. To refuse the change, decline the form.
 
-Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, the meal and every item with its quantity or values, authorizes a change.
+Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form authorizes a change. Check the date, meal and each item for food, or the timestamp and values for a measurement.
 
 Declining, adding and undoing were tested this way. The declined addition returned `NOT_CONFIRMED`. The three sample entries and 369 kcal stayed unchanged, and Claude Code did not retry.
 
@@ -53,7 +53,7 @@ claude mcp remove yazio
 claude mcp add yazio -- /absolute/path/to/yazio-butler serve --allow-writes
 ```
 
-`log_meal` and `undo` are now available. Each new addition or removal needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
+`log_meal`, `track` and `undo` are now available. Each new addition or removal needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
 
 ## Switch modes
 
@@ -61,10 +61,10 @@ The mode is part of the registered command, so switching always means removing `
 
 | Arguments | Diary | Tools |
 | --- | --- | --- |
-| `serve --demo` | Synthetic, reset on every start | All seven |
+| `serve --demo` | Synthetic, reset on every start | All eight |
 | `serve --demo --read-only` | Synthetic, reset on every start | Five read tools |
 | `serve --read-only` | YAZIO | Five read tools |
-| `serve --allow-writes` | YAZIO | All seven |
+| `serve --allow-writes` | YAZIO | All eight |
 
 `--allow-writes` cannot be combined with `--demo` or `--read-only`. Without any of these options, `serve` is live and read-only. Switching keeps the [local journal](../SECURITY.md) of live writes, so you can still undo them once writes are enabled again. Before replacing the binary with a newer one, [stop all servers and copy the journal](../SECURITY.md#update-the-journal).
 
@@ -79,7 +79,7 @@ claude -p "Review my last seven full days in YAZIO." \
 
 With the demo, `claude -p` has returned correct results from `day` with entries, `period` and `recent_foods` for dinner.
 
-If writes are enabled, an unattended `log_meal` or `undo` still changes nothing without a confirmed form. Log meals in an interactive session instead.
+If writes are enabled, an unattended `log_meal`, `track` or `undo` still changes nothing without a confirmed form. Use an interactive session for changes.
 
 ## Troubleshooting
 
@@ -87,7 +87,7 @@ If writes are enabled, an unattended `log_meal` or `undo` still changes nothing 
 | --- | --- |
 | `yazio` does not connect | Run the registered command in the same shell. Butler names a missing setting on stderr. Stop it with Ctrl+C if it starts. |
 | `yazio` already exists | Remove it first, using the scope in which it was added. |
-| `log_meal` and `undo` are missing | The server is read-only. See [Switch modes](#switch-modes). |
+| `log_meal`, `track` and `undo` are missing | The server is read-only. See [Switch modes](#switch-modes). |
 | `FORM_REQUIRED` | The client does not support forms. Update Claude Code and use an interactive session. |
 | `NOT_CONFIRMED` | The form was declined, expired or could not be answered. Nothing was changed. |
 | `DIARY_ERROR` with `authentication failed` | Check the credentials in the environment, then start a new session. |

@@ -10,7 +10,8 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `saved_foods` | Required `kind`, either `meals`, `recipes` or `favorites`. Optional `name` | Up to 15 saved meals, own recipes or favorites. See [Saved foods](#saved-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items`, each a product, a recipe or a quick entry | Receipt after one confirmation. Use the same ID and exact arguments for a status check. See [Example meal](#example-meal). |
-| `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
+| `track` | Unique `request_id` UUID, optional `date` and exactly one of `weight` or `training` | Receipt after one confirmation. See [Record a measurement](#record-a-measurement). |
+| `undo` | The original `request_id` from `log_meal` or `track` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
 
 ## Day entries
 
@@ -178,7 +179,33 @@ The notice never blocks the addition. It ignores quick entries, even with the sa
 
 A recipe or quick entry that you did not log with Butler may be unreadable without blocking `log_meal` or `undo`. If a row with the ID of one of Butler's own entries cannot be read, whatever its kind, Butler reports an error or an unconfirmed status. It never concludes that the entry is gone. A row without a valid ID cannot be matched to anything and is ignored. An unreadable product row still fails the whole read.
 
-Butler writes every entry at midnight. If one of its recipes or quick entries is found at another time of day, it counts as changed, like a recipe with other portions or a quick entry with another name or without a value that was sent. The call then returns `JOURNAL_ERROR`, and nothing is confirmed or removed. The time of products is not compared.
+Butler writes every food entry at midnight. If one of its recipes or quick entries is found at another time of day, it counts as changed, like a recipe with other portions or a quick entry with another name or without a value that was sent. The call then returns `JOURNAL_ERROR`, and nothing is confirmed or removed. The time of products is not compared.
+
+## Record a measurement
+
+Use `track` for one measurement per request. Supply only the fields shown for the chosen kind. For example, to record a weight today, send the following.
+
+```json
+{"request_id":"eda1d3cb-2953-4f82-a313-97a491ef3b3d","weight":{"kg":80.125}}
+```
+
+For a training on a specific date, give its name, duration in minutes and energy in kcal.
+
+```json
+{
+  "request_id":"d21401db-a436-4128-b03a-228c2d331e7d",
+  "date":"2026-01-14",
+  "training":{"name":"Rowing","minutes":30,"kcal":200}
+}
+```
+
+Weight must be 20–500 kg. A training needs 1–1440 minutes and 0–10000 kcal. Ask the user for missing calories. Never estimate them or use zero by default. Names follow the [quick entry rules](#quick-entries), including the 80-character limit. The cleaned name in the form is stored and sent unchanged. Butler adds only custom trainings. Steps and water cannot be written.
+
+The date defaults to today in `BUTLER_TIMEZONE`. The form shows the local time when preparing today's measurement, or `12:00:00` for an earlier day. Future dates are refused. The form also lists all existing weights or all regular and custom trainings on that date. If the list or any of its rows cannot be read, Butler returns `DIARY_ERROR` before asking for confirmation and writes nothing.
+
+Use a fresh ID for each new request across meals and measurements. Retry with the same arguments and ID to check the receipt. Butler keeps the original timestamp even across midnight and never resends an uncertain addition. To see the latest weight of each date, use `period` with `include_weight`. To see trainings, use `day` with `include_exercises`.
+
+Undo has its own form and checks the original ID, type, timestamp and values before removal. An unreadable or edited measurement cannot be removed. Other measurements on the same day stay in place. Measurement writes and undo have only been [tested with synthetic data](live.md#writing).
 
 ## Errors
 
@@ -188,8 +215,9 @@ Failed calls return a `code` and usually a `message`. Uncertain writes return a 
 | --- | --- |
 | `NOT_CONFIRMED` | The form was declined, expired or could not be answered. This attempt changed nothing. |
 | `FORM_REQUIRED` | The client does not support form elicitation. This attempt changed nothing. |
-| `DIARY_ERROR` | The diary, a product or a recipe could not be read. From `log_meal` or `undo`, this attempt changed nothing. |
+| `DIARY_ERROR` | The diary, a product or a recipe could not be read. From `log_meal`, `track` or `undo`, this attempt changed nothing. |
 | `INVALID_MEAL` | Use 1 to 12 items. Products need their base unit and an amount from 0.01 to 10000, recipes 0.01 to 100 portions. For quick entries see [their limits](#example-meal). |
+| `INVALID_MEASUREMENT` | Check the date, kind and [measurement limits](#record-a-measurement). |
 | `INVALID_PERIOD` | See [Period review](#period-review). |
 | `INVALID_QUERY` | The search text is empty or longer than 256 bytes. |
 | `JOURNAL_ERROR` | The message gives the reason, such as an unknown or reused request ID or an entry changed in the app. If it says that the outcome may be unknown, inspect the diary before any further change. |

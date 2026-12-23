@@ -1,6 +1,7 @@
 //! YAZIO's JSON shapes and their validated conversion to diary types.
 use butler_core::{
     Day, DayTotals, DiaryError, Entries, Entry, Item, Meal, Nutrition, Unit, Weighing, exercise,
+    track::{self, Measurement, Measurements},
 };
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
@@ -211,6 +212,139 @@ impl Training {
             minutes: self.duration,
             kcal: self.energy,
         })
+    }
+}
+
+/// One array per type of body value. A type without measurements can be missing.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct BodyValues(std::collections::BTreeMap<String, Vec<Value>>);
+
+impl BodyValues {
+    pub fn into_weights(mut self, date: Date) -> Measurements {
+        let weights = self.0.remove("weight").unwrap_or_default();
+        let mut listed = Measurements::default();
+        list(&mut listed, &weights, date, |row| {
+            let kg = row["value"].as_f64()?;
+            Some(track::Value::Weight { kg })
+        });
+        let others = self.0.values().flatten();
+        listed.other_ids.extend(others.filter_map(row_id));
+        listed
+    }
+}
+
+/// Both lists are required, because a missing one could hide trainings. Unlike in [`Exercises`],
+/// the rows are read one by one.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Trainings(Map<String, Value>);
+
+impl Trainings {
+    pub fn into_measurements(self, date: Date) -> Result<Measurements, DiaryError> {
+        let mut listed = Measurements::default();
+        for kind in ["training", "custom_training"] {
+            let rows = self
+                .0
+                .get(kind)
+                .and_then(Value::as_array)
+                .ok_or(DiaryError::InvalidResponse)?;
+            list(&mut listed, rows, date, |row| {
+                Some(track::Value::Training {
+                    // Kept as it is, so that any change to an own training stays visible.
+                    name: row["name"].as_str()?.to_owned(),
+                    minutes: row["duration"].as_f64()?,
+                    kcal: row["energy"].as_f64()?,
+                })
+            });
+            // Butler only writes custom trainings. A readable regular one is never its own.
+            if kind == "training" {
+                listed.other_ids.extend(rows.iter().filter_map(row_id));
+            }
+        }
+        Ok(listed)
+    }
+}
+
+fn row_id(row: &Value) -> Option<Uuid> {
+    Uuid::deserialize(&row["id"]).ok()
+}
+
+/// Adds every row to `listed`, as readable or not.
+fn list(
+    listed: &mut Measurements,
+    rows: &[Value],
+    date: Date,
+    parse: fn(&Value) -> Option<track::Value>,
+) {
+    let read = |row: &Value| {
+        let text = row["date"].as_str()?;
+        let at = DateTime::strptime(DATE_TIME, text).ok()?;
+        (at.date() == date && at.strftime(DATE_TIME).to_string() == text).then_some(Measurement {
+            id: row_id(row)?,
+            at,
+            value: parse(row)?,
+        })
+    };
+    for row in rows {
+        match read(row) {
+            Some(measurement) => listed.rows.push(measurement),
+            None => {
+                listed.unreadable.push(row_id(row));
+            }
+        }
+    }
+}
+
+/// Body for adding one measurement, as a list under the name of its type.
+#[derive(Serialize)]
+pub enum NewMeasurement<'a> {
+    #[serde(rename = "weight")]
+    Weight([NewWeight; 1]),
+    #[serde(rename = "custom_training")]
+    Training([NewTraining<'a>; 1]),
+}
+
+#[derive(Serialize)]
+pub struct NewWeight {
+    id: Uuid,
+    date: String,
+    value: f64,
+}
+
+/// The duration is in minutes. Without energy, YAZIO would store zero.
+#[derive(Serialize)]
+pub struct NewTraining<'a> {
+    id: Uuid,
+    date: String,
+    name: &'a str,
+    duration: f64,
+    energy: f64,
+}
+
+impl<'a> NewMeasurement<'a> {
+    /// Expects a measurement that was checked before.
+    pub fn new(measurement: &'a Measurement) -> Self {
+        let id = measurement.id;
+        let date = measurement.at.strftime(DATE_TIME).to_string();
+        match &measurement.value {
+            track::Value::Weight { kg } => Self::Weight([NewWeight {
+                id,
+                date,
+                value: *kg,
+            }]),
+            track::Value::Training {
+                name,
+                minutes,
+                kcal,
+            } => Self::Training([NewTraining {
+                id,
+                date,
+                name,
+                duration: *minutes,
+                energy: *kcal,
+            }]),
+        }
     }
 }
 

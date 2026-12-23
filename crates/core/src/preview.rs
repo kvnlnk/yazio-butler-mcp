@@ -21,7 +21,7 @@ pub enum Portion {
 }
 
 /// Derived structs also accept their values as an array, which the input schema does not allow.
-fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -199,7 +199,7 @@ pub async fn prepare(
     Ok(resolved)
 }
 
-fn label(raw: &str) -> String {
+pub(crate) fn label(raw: &str) -> String {
     raw.chars().filter(quick::is_plain).take(80).collect()
 }
 

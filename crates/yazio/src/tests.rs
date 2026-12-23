@@ -7,6 +7,7 @@ use butler_core::intake::{Intake, IntakeKind, Intakes, Nutrients};
 use butler_core::period::{DayStatus, Period, PeriodError, review};
 use butler_core::recent::{MAX_FOODS, RecentFood, RecentFoods};
 use butler_core::saved::{MAX_SAVED, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
+use butler_core::track::{Kind, Measurement, Measurements, Value as Measured};
 use butler_core::{Diary, DiaryError, Entries, Entry, Item, Meal, Nutrition, Unit};
 use jiff::civil::Date;
 use serde_json::{Value, json};
@@ -2638,6 +2639,280 @@ async fn unauthorized_write_renews_the_token_for_the_next_call() {
         Err(DiaryError::Authentication)
     );
     yazio.add(&[entry(1)]).await.unwrap();
+}
+
+// --- Weight and training ---
+
+const BODY_VALUES: &str = "/user/bodyvalues";
+
+fn weight(kg: f64) -> Measurement {
+    Measurement {
+        id: ENTRY,
+        at: date().at(7, 5, 9, 0),
+        value: Measured::Weight { kg },
+    }
+}
+
+fn training(name: &str, minutes: f64, kcal: f64) -> Measurement {
+    Measurement {
+        value: Measured::Training {
+            name: name.into(),
+            minutes,
+            kcal,
+        },
+        ..weight(80.0)
+    }
+}
+
+fn weight_row(id: Uuid, value: Value) -> Value {
+    json!({"id": id, "date": "2026-12-17 07:05:09", "value": value})
+}
+
+fn training_row(id: Uuid) -> Value {
+    json!({"id": id, "date": "2026-12-17 07:05:09", "name": "Rowing", "duration": 45.5, "energy": 0.0})
+}
+
+/// Reads the measurements of 2026-12-17 and checks that this takes one request.
+async fn read_measurements(kind: Kind, body: &Value) -> Result<Measurements, DiaryError> {
+    let route = match kind {
+        Kind::Weight => BODY_VALUES,
+        Kind::Training => EXERCISES,
+    };
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v15{route}")))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let result = yazio.measurements(kind, date()).await;
+    assert_eq!(data_requests(&server).await, [format!("/v15{route}")]);
+    result
+}
+
+#[tokio::test]
+async fn measurements_are_sent_once_in_the_exact_format_and_read_back() {
+    for (measurement, route, removal, sent, listed) in [
+        (
+            weight(80.125),
+            BODY_VALUES,
+            BODY_VALUES,
+            json!({"weight": [weight_row(ENTRY, json!(80.125))]}),
+            json!({"weight": [weight_row(ENTRY, json!(80.125))], "waist": []}),
+        ),
+        (
+            training("Rowing", 45.5, 0.0),
+            EXERCISES,
+            "/user/exercises/trainings",
+            json!({"custom_training": [training_row(ENTRY)]}),
+            json!({"training": [], "custom_training": [training_row(ENTRY)], "activity": null}),
+        ),
+    ] {
+        let (server, yazio) = signed_in().await;
+        for (verb, route, body) in [("POST", route, sent), ("DELETE", removal, json!([ENTRY]))] {
+            Mock::given(method(verb))
+                .and(path(format!("/v15{route}")))
+                .and(body_json(body))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mock_get(&server, route, listed).await;
+        yazio.record(&measurement).await.unwrap();
+        let kind = measurement.value.kind();
+        let read = yazio.measurements(kind, date()).await.unwrap();
+        let expected = Measurements {
+            rows: vec![measurement],
+            ..Measurements::default()
+        };
+        assert_eq!(read, expected);
+        yazio.erase(kind, ENTRY).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn weights_may_be_missing_repeated_or_unreadable() {
+    let other = Uuid::from_u128(1);
+    for body in [json!({}), json!({"weight": []}), json!({"waist": []})] {
+        let read = read_measurements(Kind::Weight, &body).await;
+        assert_eq!(read, Ok(Measurements::default()), "{body}");
+    }
+    let body = json!({"weight": [weight_row(ENTRY, json!(80)), weight_row(other, json!(0))]});
+    let read = read_measurements(Kind::Weight, &body).await.unwrap();
+    let second = Measurement {
+        id: other,
+        ..weight(0.0)
+    };
+    assert_eq!(read.rows, [weight(80.0), second]);
+
+    // An unreadable row is never dropped silently.
+    let mut undated = weight_row(ENTRY, json!(80));
+    undated["date"] = json!("2026-12-17");
+    let mut moved = weight_row(ENTRY, json!(80));
+    moved["date"] = json!("2026-12-18 07:05:09");
+    let mut missing = weight_row(ENTRY, json!(80));
+    missing.as_object_mut().unwrap().remove("value");
+    for row in [
+        weight_row(ENTRY, Value::Null),
+        weight_row(ENTRY, json!("80")),
+        undated,
+        moved,
+        missing,
+    ] {
+        let body = json!({"weight": [row, weight_row(other, json!(80))]});
+        let read = read_measurements(Kind::Weight, &body).await.unwrap();
+        assert_eq!((read.rows.len(), read.unreadable.len()), (1, 1), "{body}");
+        assert_eq!(read.verify(ENTRY), Err(DiaryError::InvalidResponse));
+        assert_eq!(read.verify(other), Ok(()));
+    }
+    // Without an ID, the row could belong to any request.
+    let body = json!({"weight": [{"value": 80}, [ENTRY, "2026-12-17 07:05:09", 80]]});
+    let read = read_measurements(Kind::Weight, &body).await.unwrap();
+    assert_eq!((read.rows.len(), read.unreadable.len()), (0, 2));
+    assert!(read.other_ids.is_empty());
+    assert_eq!(read.verify(ENTRY), Err(DiaryError::InvalidResponse));
+
+    // An own ID under another type is neither absent nor a weight.
+    let body = json!({"weight": [], "waist": [weight_row(ENTRY, json!(80))]});
+    let read = read_measurements(Kind::Weight, &body).await.unwrap();
+    assert_eq!((read.rows.len(), read.unreadable.len()), (0, 0));
+    assert_eq!(read.verify(ENTRY), Err(DiaryError::InvalidResponse));
+}
+
+#[tokio::test]
+async fn trainings_of_both_types_are_listed_but_only_custom_ones_can_be_own() {
+    let other = Uuid::from_u128(1);
+    let body = json!({"training": [training_row(ENTRY)], "custom_training": [training_row(other)]});
+    let read = read_measurements(Kind::Training, &body).await.unwrap();
+    let ids: Vec<_> = read.rows.iter().map(|row| row.id).collect();
+    assert_eq!((ids, read.unreadable.len()), (vec![ENTRY, other], 0));
+    assert_eq!(read.verify(ENTRY), Err(DiaryError::InvalidResponse));
+    assert_eq!(read.verify(other), Ok(()));
+
+    for (field, value) in [
+        ("name", Value::Null),
+        ("duration", Value::Null),
+        ("duration", json!("45")),
+        ("energy", Value::Null),
+        ("date", json!("07:05:09")),
+        ("date", json!("2026-12-17 07:05:60")),
+        ("date", json!("2026-12-16 07:05:09")),
+    ] {
+        for list in ["training", "custom_training"] {
+            let mut body = json!({"training": [], "custom_training": []});
+            let mut row = training_row(ENTRY);
+            row[field] = value.clone();
+            body[list] = json!([row, training_row(other)]);
+            let read = read_measurements(Kind::Training, &body).await.unwrap();
+            assert_eq!((read.rows.len(), read.unreadable.len()), (1, 1), "{body}");
+            assert_eq!(read.verify(ENTRY), Err(DiaryError::InvalidResponse));
+        }
+    }
+    // Any difference to the sent name has to stay visible.
+    let mut row = training_row(ENTRY);
+    row["name"] = json!(" Rowing");
+    let body = json!({"training": [], "custom_training": [row]});
+    let read = read_measurements(Kind::Training, &body).await.unwrap();
+    assert_eq!(read.rows, [training(" Rowing", 45.5, 0.0)]);
+}
+
+#[tokio::test]
+async fn unreadable_measurement_lists_are_errors() {
+    for (kind, body) in [
+        (Kind::Weight, json!([])),
+        (Kind::Weight, Value::Null),
+        (Kind::Weight, json!({"weight": null})),
+        (Kind::Weight, json!({"weight": {}})),
+        (Kind::Weight, json!({"error": "temporarily unavailable"})),
+        (Kind::Training, json!([])),
+        (Kind::Training, json!([[], []])),
+        (Kind::Training, json!({})),
+        // A missing list could hide trainings.
+        (Kind::Training, json!({"custom_training": []})),
+        (Kind::Training, json!({"training": []})),
+        (
+            Kind::Training,
+            json!({"training": [], "custom_training": null}),
+        ),
+    ] {
+        let read = read_measurements(kind, &body).await;
+        assert_eq!(read, Err(DiaryError::InvalidResponse), "{body}");
+    }
+    for (status, error) in [
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (500, DiaryError::Unavailable),
+    ] {
+        let (server, yazio) = signed_in().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        for kind in [Kind::Weight, Kind::Training] {
+            assert_eq!(yazio.measurements(kind, date()).await, Err(error));
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_measurements_never_reach_the_network() {
+    let server = MockServer::start().await;
+    let yazio = client(&server);
+    let rejected = Err(DiaryError::Rejected);
+    let mut unnamed = weight(80.0);
+    unnamed.id = Uuid::nil();
+    for bad in [
+        unnamed,
+        weight(19.9),
+        weight(f64::NAN),
+        training("Row\n", 30.0, 1.0),
+        training("Row", 0.0, 1.0),
+        training("Row", 30.0, -1.0),
+    ] {
+        assert_eq!(yazio.record(&bad).await, rejected, "{bad:?}");
+    }
+    for kind in [Kind::Weight, Kind::Training] {
+        assert_eq!(yazio.erase(kind, Uuid::nil()).await, rejected);
+        let read = yazio.measurements(kind, Date::MIN).await;
+        assert_eq!(read, Err(DiaryError::Rejected));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_measurement_writes_are_sent_exactly_once() {
+    for (status, error) in [
+        (400, DiaryError::RejectedStatus(400)),
+        (401, DiaryError::Authentication),
+        (404, DiaryError::RejectedStatus(404)),
+        (429, DiaryError::Unavailable),
+        (500, DiaryError::Unavailable),
+    ] {
+        for measurement in [weight(80.0), training("Rowing", 30.0, 200.0)] {
+            let (server, yazio) = signed_in().await;
+            for verb in ["POST", "DELETE"] {
+                Mock::given(method(verb))
+                    .and(path_regex("^/v15/user/"))
+                    .respond_with(ResponseTemplate::new(status))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            assert_eq!(yazio.record(&measurement).await, Err(error));
+            let kind = measurement.value.kind();
+            assert_eq!(yazio.erase(kind, ENTRY).await, Err(error));
+        }
+    }
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v15{BODY_VALUES}")))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(30)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let late = yazio.record(&weight(80.0)).await;
+    assert_eq!(late, Err(DiaryError::Unavailable));
 }
 
 // --- Transport ---
