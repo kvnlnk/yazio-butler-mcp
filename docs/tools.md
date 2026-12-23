@@ -249,6 +249,6 @@ An error on a repeated request says nothing about the original attempt. Never us
 | `unconfirmed` | The outcome is unknown. Recheck using the original request. |
 | `rejected` | The add was refused. Check the account and diary before attempting a new request. |
 | `undone` | The operation has been removed on the original date. A replay will not restore it. |
-| `undo_unconfirmed` | Removal could not be verified. Check for moved entries or delayed updates. |
+| `undo_unconfirmed` | The undo could not be verified. Check the original date for moved entries, the water total or delayed updates. Do not repeat the change with a new ID. |
 
 The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal, so check the [duplicate notice](#duplicate-notice) before confirming. A replay checks a historical operation, so use `day` for current totals. If an original product or recipe becomes unavailable, for example because the recipe was deleted, undo or replay may fail. Check the app manually in that case. Before updating Butler, read [how to update the journal](../SECURITY.md#update-the-journal).

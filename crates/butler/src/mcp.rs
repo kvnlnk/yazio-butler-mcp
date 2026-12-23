@@ -217,7 +217,7 @@ fn report(result: Result<Receipt, Failure>) -> CallToolResult {
             "The original add is unverified. Check the diary and reuse the exact original request ID."
         }
         Status::UndoUnconfirmed => {
-            "Removal could not be verified. Check the original date and any moved entries."
+            "The undo could not be verified. Check the original date for moved entries or the water total. Do not repeat the change with a new ID."
         }
     };
     CallToolResult::structured_error(
@@ -767,6 +767,8 @@ mod tests {
         stored: Mutex<Vec<Entry>>,
         water: Mutex<u32>,
         water_posts: Mutex<Vec<(jiff::civil::DateTime, u32)>>,
+        /// While set, water writes are lost without a clear answer.
+        water_lost: AtomicBool,
         read_error: Mutex<Option<DiaryError>>,
         reads: Mutex<Vec<Date>>,
         adds: Mutex<Vec<Vec<Entry>>>,
@@ -863,6 +865,9 @@ mod tests {
         }
         async fn set_water(&self, at: jiff::civil::DateTime, ml: u32) -> Result<(), DiaryError> {
             self.water_posts.lock().unwrap().push((at, ml));
+            if self.water_lost.load(SeqCst) {
+                return Err(DiaryError::Unavailable);
+            }
             *self.water.lock().unwrap() = ml;
             Ok(())
         }
@@ -1285,5 +1290,32 @@ mod tests {
                 .iter()
                 .all(|date| *date == january(14))
         );
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_water_undo_names_the_total_and_is_never_sent_again() {
+        let diary = Arc::new(Recorder::default());
+        let mut client = Client::connect(diary.clone()).await;
+        let id = Uuid::new_v4();
+        let args = json!({"request_id":id,"date":"2026-01-14","water":{"add_ml":250}});
+        let undo = json!({"request_id":id});
+        let at = january(14).at(23, 59, 59, 0);
+        *diary.water.lock().unwrap() = 750;
+        let form = client.call("track", &args).await;
+        client.accept(&form).await;
+
+        diary.water_lost.store(true, SeqCst);
+        let form = client.call("undo", &undo).await;
+        let first = client.accept(&form).await;
+        diary.water_lost.store(false, SeqCst);
+        let second = client.call("undo", &undo).await;
+        for reply in [first, second] {
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let receipt = &reply["result"]["structuredContent"];
+            assert_eq!(receipt["status"], "undo_unconfirmed", "{reply}");
+            let message = receipt["message"].as_str().unwrap();
+            assert!(message.contains("water total"), "{message}");
+        }
+        assert_eq!(*diary.water_posts.lock().unwrap(), [(at, 1000), (at, 750)]);
     }
 }

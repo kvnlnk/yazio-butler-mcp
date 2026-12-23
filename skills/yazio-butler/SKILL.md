@@ -1,6 +1,6 @@
 ---
 name: yazio-butler
-description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, training and steps, product search, meal ideas from recent foods, saved meals, recipes and favorites, confirmed meal, weight and training logging and undo.
+description: Use the YAZIO Butler MCP tools for daily nutrition totals, weekly reviews, recorded weight, training and steps, product search, meal ideas from recent foods, saved meals, recipes and favorites, confirmed meal, weight, training and water logging and undo.
 ---
 
 # Diary workflow
