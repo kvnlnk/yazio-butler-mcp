@@ -58,6 +58,16 @@ A checked item has passed on that one account, except for the client items, whic
 
 ### Writing
 
+Butler has tested `track` only with synthetic data. The formats below are assumptions from [fliptheweb/yazio-mcp at 51b057b](https://github.com/fliptheweb/yazio-mcp/tree/51b057b/src/api) under `/v15`. These checks remain open.
+
+- [ ] Read `GET /user/bodyvalues?date=…` for a day with no weight and one with several weights. Check whether `weight` is omitted when empty, whether values can be null or missing and whether each row includes a stable ID and local timestamp.
+- [ ] Confirm that `GET /user/exercises?date=…` returns both training lists with IDs and timestamps. Compare all existing entries in the form with the app and decline the form.
+- [ ] Confirm one weight via `POST /user/bodyvalues` and one custom training via `POST /user/exercises`. Check kilograms, name, minutes and kcal, including fractional values and explicit zero kcal. Compare `day` and `period` with the app.
+- [ ] Verify that each ID and local `YYYY-MM-DD HH:MM:SS` time survives read-back unchanged, including noon for a past date. Replay after midnight and check that no second row appears.
+- [ ] Edit the time or a value in the app. Verify that undo refuses removal. On unchanged entries, check that `DELETE /user/bodyvalues` and `DELETE /user/exercises/trainings` accept an array with just the original ID and preserve other entries on the same date.
+
+The following checks cover meals and the journal.
+
 - [x] Decline an addition. Check for `NOT_CONFIRMED` and an unchanged `day`.
 - [x] Request an already logged product under a new request ID. Check that the duplicate notice shows its exact name and amount, then decline so that no duplicate is added.
 - [x] Approve a small batch with a fractional amount. Check that the receipt is `applied`, which requires matching IDs, dates, meals and amounts.
@@ -77,7 +87,7 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Log a quick entry with 0 kcal and one with a name of 80 characters. Check that YAZIO neither refuses nor shortens them.
 - [ ] Log a product, a recipe and a quick entry together. Check that a replay changes nothing and that one undo removes all three.
 - [ ] Change the name, calories or a macro of a logged quick entry in the app. Check that undo refuses to remove anything.
-- [ ] Update a journal of the previous format after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
+- [ ] Update journals from versions 1 and 2 to version 3 after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
 
 ### Clients
 

@@ -1,8 +1,9 @@
 //! Crash-safe record of diary writes, so that no confirmed request is ever sent twice.
 //!
 //! Every write is reserved in SQLite *before* the diary is contacted. Whoever wins the reservation
-//! is the only one to ever call [`Diary::add`] for that request. All later calls only read the
-//! diary to find out what happened. No database lock or transaction is held across an `.await`.
+//! is the only one to ever call [`Diary::add`] or [`Diary::record`] for that request. All later
+//! calls only read the diary to find out what happened. No database lock or transaction is held
+//! across an `.await`.
 use std::{
     collections::{BTreeSet, HashSet},
     fs::OpenOptions,
@@ -11,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use butler_core::{Diary, DiaryError, Entry, Item, Meal, quick};
+use butler_core::{
+    Diary, DiaryError, Entry, Item, Meal, quick,
+    track::{Measurement, Value},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -74,8 +78,9 @@ pub fn file_name(username: &str) -> String {
     format!("{hash}.sqlite3")
 }
 
-const SCHEMA_VERSION: i64 = 2;
-/// Unchanged since version 1.
+const SCHEMA_VERSION: i64 = 3;
+/// Unchanged since version 1. Meals and measurements share this table, so an ID can only ever
+/// belong to one of them.
 /// `settled`: the write was definitively refused.
 /// `undo`: 0 = not requested, 1 = started, 2 = finished.
 const REQUESTS: &str = "
@@ -84,6 +89,7 @@ const REQUESTS: &str = "
         settled INTEGER NOT NULL DEFAULT 0,
         undo INTEGER NOT NULL DEFAULT 0
     ) STRICT;";
+/// Unchanged since version 2.
 /// `food_id` and `quantity`: product and base units, or recipe and portions.
 /// `name` to `fat_g`: quick entries only, with the name as sent. A macro that was not sent is null.
 /// `seen`: the diary listed the entry at least once.
@@ -119,6 +125,36 @@ const COPY_VERSION_1: &str = "
         SELECT id, request_id, position, 'product', product_id, amount, meal, date, seen
         FROM entries_v1;
     DROP TABLE entries_v1;";
+/// Added in version 3. A request has either entries or one measurement.
+/// `at`: local date and time as sent.
+/// `kind` water is reserved. Nothing writes or reads it yet. It has no ID in the diary, so its row
+/// would hold the day's total before and after instead.
+const MEASUREMENTS: &str = "
+    CREATE TABLE measurements (
+        request_id TEXT PRIMARY KEY REFERENCES requests(id),
+        id TEXT UNIQUE,
+        kind TEXT NOT NULL,
+        at TEXT NOT NULL,
+        kg REAL,
+        name TEXT,
+        minutes REAL,
+        kcal REAL,
+        before_ml REAL,
+        after_ml REAL,
+        seen INTEGER NOT NULL DEFAULT 0,
+        CHECK (CASE
+            WHEN kind = 'weight' THEN
+                id IS NOT NULL AND kg IS NOT NULL
+                AND coalesce(name, minutes, kcal, before_ml, after_ml) IS NULL
+            WHEN kind = 'training' THEN
+                id IS NOT NULL AND name IS NOT NULL AND minutes IS NOT NULL AND kcal IS NOT NULL
+                AND coalesce(kg, before_ml, after_ml) IS NULL
+            WHEN kind = 'water' THEN
+                before_ml IS NOT NULL AND after_ml IS NOT NULL
+                AND coalesce(id, kg, name, minutes, kcal) IS NULL
+            ELSE 0
+        END)
+    ) STRICT;";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Undo {
@@ -127,18 +163,43 @@ enum Undo {
     Finished = 2,
 }
 
+/// What a request wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operation {
+    Meal(Vec<Entry>),
+    Measurement(Measurement),
+}
+
+impl Operation {
+    /// Number of rows in the diary.
+    fn len(&self) -> usize {
+        match self {
+            Self::Meal(entries) => entries.len(),
+            Self::Measurement(_) => 1,
+        }
+    }
+
+    /// Asks the diary to remove these own rows.
+    async fn remove(&self, diary: &dyn Diary, ids: &[Uuid]) -> Result<(), DiaryError> {
+        match self {
+            Self::Meal(_) => diary.remove(ids).await,
+            Self::Measurement(own) => diary.erase(own.value.kind(), own.id).await,
+        }
+    }
+}
+
 /// Snapshot of one journaled request.
 struct Record {
     id: Uuid,
     settled: bool,
     undo: Undo,
-    entries: Vec<Entry>,
+    operation: Operation,
     seen: HashSet<Uuid>,
 }
 
 impl Record {
     fn all_seen(&self) -> bool {
-        self.seen.len() == self.entries.len()
+        self.seen.len() == self.operation.len()
     }
 
     fn receipt(&self) -> Receipt {
@@ -196,10 +257,11 @@ impl Journal {
                 tx.execute_batch(ENTRIES)?;
                 tx.execute_batch(COPY_VERSION_1)?;
             }
-            SCHEMA_VERSION => {}
+            2 | SCHEMA_VERSION => {}
             _ => return Err(JournalError::Storage),
         }
         if version != SCHEMA_VERSION {
+            tx.execute_batch(MEASUREMENTS)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -231,20 +293,42 @@ impl Journal {
         }
 
         if self.reserve(request_id, entries)? {
-            let result = diary.add(entries).await;
-            // A 2xx reply may still describe a partial batch. Verify IDs and values.
-            if matches!(
-                result,
-                Err(DiaryError::Authentication
-                    | DiaryError::NotFound
-                    | DiaryError::RecipeNotFound
-                    | DiaryError::Rejected
-                    | DiaryError::RejectedStatus(_))
-            ) {
-                self.record_outcome(request_id, true, &HashSet::new())?;
-            }
+            self.settle(request_id, diary.add(entries).await)?;
         }
         self.reconcile(diary, request_id).await
+    }
+
+    /// Like [`Self::submit`], for one measurement. A replay compares its value and date, but not
+    /// its time of day, which depends on when the request was made.
+    pub async fn submit_measurement(
+        &self,
+        diary: &dyn Diary,
+        request_id: Uuid,
+        measurement: &Measurement,
+    ) -> Result<Receipt, JournalError> {
+        if !measurement.is_valid() {
+            return Err(JournalError::InvalidRequest);
+        }
+        if self.reserve_measurement(request_id, measurement)? {
+            self.settle(request_id, diary.record(measurement).await)?;
+        }
+        self.reconcile(diary, request_id).await
+    }
+
+    /// Records a definite refusal. A 2xx reply may still describe a partial batch, so it proves
+    /// nothing until the IDs and values are read back.
+    fn settle(&self, request_id: Uuid, result: Result<(), DiaryError>) -> Result<(), JournalError> {
+        if matches!(
+            result,
+            Err(DiaryError::Authentication
+                | DiaryError::NotFound
+                | DiaryError::RecipeNotFound
+                | DiaryError::Rejected
+                | DiaryError::RejectedStatus(_))
+        ) {
+            self.record_outcome(request_id, true, &HashSet::new())?;
+        }
+        Ok(())
     }
 
     pub async fn reconcile(
@@ -256,9 +340,9 @@ impl Journal {
         if record.all_seen() || record.undo != Undo::No {
             return Ok(record.receipt());
         }
-        match read(diary, &record.entries).await {
+        match read(diary, &record.operation).await {
             Ok(found) => Ok(self
-                .record_outcome(request_id, false, &ids_of(&found))?
+                .record_outcome(request_id, false, &found.into_iter().collect())?
                 .receipt()),
             Err(JournalError::EntryChanged) => Err(JournalError::EntryChanged),
             Err(_) if record.seen.is_empty() => Ok(Receipt {
@@ -269,12 +353,20 @@ impl Journal {
         }
     }
 
-    /// The entries as originally written, whatever happened to them since. Reads only the journal.
-    pub fn undo_entries(&self, request_id: Uuid) -> Result<Vec<Entry>, JournalError> {
-        Ok(self.load(request_id)?.entries)
+    /// What was originally written, whatever happened to it since. Reads only the journal.
+    pub fn operation(&self, request_id: Uuid) -> Result<Operation, JournalError> {
+        Ok(self.load(request_id)?.operation)
     }
 
-    /// Removes the request's entries that are still in the diary.
+    /// Like [`Self::operation`], but the request must be a meal.
+    pub fn undo_entries(&self, request_id: Uuid) -> Result<Vec<Entry>, JournalError> {
+        match self.operation(request_id)? {
+            Operation::Meal(entries) => Ok(entries),
+            Operation::Measurement(_) => Err(JournalError::Conflict),
+        }
+    }
+
+    /// Removes the request's entries or measurement if still in the diary.
     ///
     /// If any of them was changed, nothing is removed. Repeating an unfinished undo is safe: only
     /// entries just read back unchanged are removed, and their random IDs are never written again.
@@ -285,8 +377,9 @@ impl Journal {
         if before.undo == Undo::Finished {
             return Ok(before.receipt());
         }
-        let found = read(diary, &before.entries).await?;
-        let record = self.record_outcome(request_id, false, &ids_of(&found))?;
+        let ids = read(diary, &before.operation).await?;
+        let found: HashSet<_> = ids.iter().copied().collect();
+        let record = self.record_outcome(request_id, false, &found)?;
         if record.undo == Undo::No && record.seen.is_empty() {
             return Ok(record.receipt());
         }
@@ -300,16 +393,15 @@ impl Journal {
         }
         self.advance_undo(request_id, Undo::Started)?;
         if !found.is_empty() {
-            let ids: Vec<_> = found.iter().map(|e| e.id).collect();
-            let _outcome = diary.remove(&ids).await;
-            let gone = read(diary, &before.entries)
+            let _outcome = before.operation.remove(diary, &ids).await;
+            let gone = read(diary, &before.operation)
                 .await
                 .is_ok_and(|left| left.is_empty());
             if !gone {
                 return Ok(self.load(request_id)?.receipt());
             }
         }
-        let arrived = before.seen.union(&ids_of(&found)).count() == before.entries.len();
+        let arrived = before.seen.union(&found).count() == before.operation.len();
         if before.settled || arrived {
             self.advance_undo(request_id, Undo::Finished)?;
         }
@@ -333,10 +425,9 @@ impl Journal {
     fn reserve(&self, request_id: Uuid, entries: &[Entry]) -> Result<bool, JournalError> {
         self.transact(|tx| {
             if let Some(known) = find(tx, request_id)? {
-                return if same_content(&known.entries, entries) {
-                    Ok(false)
-                } else {
-                    Err(JournalError::Conflict)
+                return match known.operation {
+                    Operation::Meal(known) if same_content(&known, entries) => Ok(false),
+                    _ => Err(JournalError::Conflict),
                 };
             }
             tx.execute(
@@ -374,6 +465,58 @@ impl Journal {
         })
     }
 
+    /// Like [`Self::reserve`], for one measurement.
+    fn reserve_measurement(
+        &self,
+        request_id: Uuid,
+        measurement: &Measurement,
+    ) -> Result<bool, JournalError> {
+        self.transact(|tx| {
+            if let Some(known) = find(tx, request_id)? {
+                return match known.operation {
+                    Operation::Measurement(known)
+                        if known.value == measurement.value
+                            && known.at.date() == measurement.at.date() =>
+                    {
+                        Ok(false)
+                    }
+                    _ => Err(JournalError::Conflict),
+                };
+            }
+            tx.execute(
+                "INSERT INTO requests (id) VALUES (?1)",
+                [request_id.to_string()],
+            )?;
+            let (kg, name, minutes, kcal) = match &measurement.value {
+                Value::Weight { kg } => (Some(*kg), None, None, None),
+                Value::Training {
+                    name,
+                    minutes,
+                    kcal,
+                } => (None, Some(name), Some(*minutes), Some(*kcal)),
+            };
+            let inserted = tx.execute(
+                "INSERT INTO measurements (request_id, id, kind, at, kg, name, minutes, kcal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (id) DO NOTHING",
+                params![
+                    request_id.to_string(),
+                    measurement.id.to_string(),
+                    measurement.value.kind().name(),
+                    format!("{} {}", measurement.at.date(), measurement.at.time()),
+                    kg,
+                    name,
+                    minutes,
+                    kcal,
+                ],
+            )?;
+            if inserted == 0 {
+                return Err(JournalError::Conflict);
+            }
+            Ok(true)
+        })
+    }
+
     fn load(&self, request_id: Uuid) -> Result<Record, JournalError> {
         self.transact(|tx| find(tx, request_id)?.ok_or(JournalError::UnknownRequest))
     }
@@ -390,10 +533,13 @@ impl Journal {
                 "UPDATE requests SET settled = max(settled, ?2) WHERE id = ?1",
                 params![request_id.to_string(), settled],
             )?;
-            let mut mark =
-                tx.prepare("UPDATE entries SET seen = 1 WHERE id = ?1 AND request_id = ?2")?;
-            for id in seen {
-                mark.execute([id.to_string(), request_id.to_string()])?;
+            for table in ["entries", "measurements"] {
+                let mut mark = tx.prepare(&format!(
+                    "UPDATE {table} SET seen = 1 WHERE id = ?1 AND request_id = ?2"
+                ))?;
+                for id in seen {
+                    mark.execute([id.to_string(), request_id.to_string()])?;
+                }
             }
             find(tx, request_id)?.ok_or(JournalError::UnknownRequest)
         })
@@ -428,19 +574,67 @@ fn find(tx: &Transaction, request_id: Uuid) -> Result<Option<Record>, JournalErr
         2 => Undo::Finished,
         _ => return Err(JournalError::Storage),
     };
-    let mut record = Record {
+    let (operation, seen) = match find_measurement(tx, &id)? {
+        Some((measurement, seen)) => {
+            let seen = seen.then_some(measurement.id).into_iter().collect();
+            (Operation::Measurement(measurement), seen)
+        }
+        None => {
+            let (entries, seen) = find_entries(tx, &id)?;
+            (Operation::Meal(entries), seen)
+        }
+    };
+    Ok(Some(Record {
         id: request_id,
         settled,
         undo,
-        entries: Vec::new(),
-        seen: HashSet::new(),
+        operation,
+        seen,
+    }))
+}
+
+/// The request's measurement, and whether the diary has listed it.
+fn find_measurement(
+    tx: &Transaction,
+    request_id: &str,
+) -> Result<Option<(Measurement, bool)>, JournalError> {
+    let mut query = tx.prepare(
+        "SELECT kind, id, at, seen, kg, name, minutes, kcal
+         FROM measurements WHERE request_id = ?1",
+    )?;
+    let mut rows = query.query([request_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
     };
+    let value = match row.get::<_, String>(0)?.as_str() {
+        "weight" => Value::Weight { kg: row.get(4)? },
+        "training" => Value::Training {
+            name: row.get(5)?,
+            minutes: row.get(6)?,
+            kcal: row.get(7)?,
+        },
+        _ => return Err(JournalError::Storage),
+    };
+    let measurement = Measurement {
+        id: parse(row.get(1)?)?,
+        at: parse(row.get(2)?)?,
+        value,
+    };
+    Ok(Some((measurement, row.get(3)?)))
+}
+
+/// The request's entries, and the IDs of those that the diary has listed.
+fn find_entries(
+    tx: &Transaction,
+    request_id: &str,
+) -> Result<(Vec<Entry>, HashSet<Uuid>), JournalError> {
+    let (mut entries, mut seen) = (Vec::new(), HashSet::new());
     let mut query = tx.prepare(
         "SELECT id, meal, date, seen, kind, food_id, quantity,
                 name, kcal, protein_g, carbs_g, fat_g
          FROM entries WHERE request_id = ?1 ORDER BY position",
     )?;
-    let mut rows = query.query([&id])?;
+    let mut rows = query.query([request_id])?;
     while let Some(row) = rows.next()? {
         let entry = Entry {
             id: parse(row.get(0)?)?,
@@ -466,11 +660,11 @@ fn find(tx: &Transaction, request_id: Uuid) -> Result<Option<Record>, JournalErr
             date: parse(row.get(2)?)?,
         };
         if row.get(3)? {
-            record.seen.insert(entry.id);
+            seen.insert(entry.id);
         }
-        record.entries.push(entry);
+        entries.push(entry);
     }
-    Ok(Some(record))
+    Ok((entries, seen))
 }
 
 fn parse<T: std::str::FromStr>(text: String) -> Result<T, JournalError> {
@@ -555,11 +749,37 @@ fn same_content(known: &[Entry], asked: &[Entry]) -> bool {
     all_known && rest.is_empty()
 }
 
-/// Reads which of `own` entries are in the diary right now, matched by ID. Fails if any of them
-/// could be there without being readable, or was changed. So whatever is returned can be recorded
-/// as seen and removed.
-async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, JournalError> {
-    let ids = ids_of(own);
+/// Reads which own rows are in the diary right now, matched by ID. Fails if any of them could be
+/// there without being readable, or was changed. So whatever is returned can be recorded as seen
+/// and removed.
+async fn read(diary: &dyn Diary, own: &Operation) -> Result<Vec<Uuid>, JournalError> {
+    match own {
+        Operation::Meal(entries) => read_entries(diary, entries).await,
+        Operation::Measurement(measurement) => read_measurement(diary, measurement).await,
+    }
+}
+
+async fn read_measurement(diary: &dyn Diary, own: &Measurement) -> Result<Vec<Uuid>, JournalError> {
+    let kind = own.value.kind();
+    let listed = diary.measurements(kind, own.at.date()).await?;
+    listed.verify(own.id)?;
+    let mut found = Vec::new();
+    for now in listed.rows.iter().filter(|now| now.id == own.id) {
+        if !own.unchanged(now) {
+            return Err(JournalError::EntryChanged);
+        }
+        found.push(now.id);
+    }
+    Ok(found)
+}
+
+/// Quantities may lose their last digits in the diary's number format.
+fn close(own: f64, now: f64) -> bool {
+    (own - now).abs() <= own * 1e-9
+}
+
+async fn read_entries(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Uuid>, JournalError> {
+    let ids: HashSet<_> = own.iter().map(|e| e.id).collect();
     let dates: BTreeSet<_> = own.iter().map(|e| e.date).collect();
     let mut found = Vec::new();
     let mut changed = false;
@@ -569,7 +789,7 @@ async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, JournalErr
         for now in listed.rows.into_iter().filter(|e| ids.contains(&e.id)) {
             changed |=
                 listed.retimed_ids.contains(&now.id) || !own.iter().any(|own| unchanged(own, &now));
-            found.push(now);
+            found.push(now.id);
         }
     }
     if changed {
@@ -579,8 +799,6 @@ async fn read(diary: &dyn Diary, own: &[Entry]) -> Result<Vec<Entry>, JournalErr
 }
 
 fn unchanged(own: &Entry, now: &Entry) -> bool {
-    // Quantities may lose their last digits in the diary's number format.
-    let close = |own: f64, now: f64| (own - now).abs() <= own * 1e-9;
     let same_item = match (&own.item, &now.item) {
         (
             Item::Product { product_id, amount },
@@ -628,10 +846,6 @@ fn unchanged(own: &Entry, now: &Entry) -> bool {
         _ => false,
     };
     same_item && (own.id, own.meal, own.date) == (now.id, now.meal, now.date)
-}
-
-fn ids_of(entries: &[Entry]) -> HashSet<Uuid> {
-    entries.iter().map(|e| e.id).collect()
 }
 
 #[cfg(test)]

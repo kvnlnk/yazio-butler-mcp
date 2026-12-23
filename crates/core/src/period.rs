@@ -10,7 +10,7 @@ use crate::{DayTotals, Diary, DiaryError, Nutrition, Weighing};
 pub const MAX_DAYS: usize = 31;
 
 /// Plausible body weights. Anything else suggests another unit or a broken response.
-const WEIGHT_KG: RangeInclusive<f64> = 20.0..=500.0;
+pub(crate) const WEIGHT_KG: RangeInclusive<f64> = 20.0..=500.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeriodError {
@@ -239,6 +239,7 @@ mod tests {
         intake::Intakes,
         recent::RecentFoods,
         saved::{SavedFoods, SavedKind},
+        track::{Kind, Measurement, Measurements},
     };
 
     struct Fake {
@@ -304,6 +305,15 @@ mod tests {
             unreachable!()
         }
         async fn remove(&self, _: &[Uuid]) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn measurements(&self, _: Kind, _: Date) -> Result<Measurements, DiaryError> {
+            unreachable!()
+        }
+        async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
+            unreachable!()
+        }
+        async fn erase(&self, _: Kind, _: Uuid) -> Result<(), DiaryError> {
             unreachable!()
         }
     }

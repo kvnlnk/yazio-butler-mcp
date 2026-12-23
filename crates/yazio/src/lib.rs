@@ -20,6 +20,7 @@ use butler_core::{
     quick,
     recent::{MAX_ENTRIES, RecentFoods, rank},
     saved::{SavedFoods, SavedKind},
+    track::{Kind, Measurement, Measurements},
 };
 use jiff::civil::Date;
 use reqwest::Method;
@@ -34,7 +35,10 @@ const CONSUMED_ITEMS: &str = "/user/consumed-items";
 const LATEST_ITEMS: &str = "/user/consumed-items/latest";
 const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
 const WEIGHT: &str = "/user/bodyvalues/weight";
+const BODY_VALUES: &str = "/user/bodyvalues";
 const EXERCISES: &str = "/user/exercises";
+/// Only for removal, which covers custom trainings too.
+const TRAININGS: &str = "/user/exercises/trainings";
 
 /// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
 /// YAZIO may refuse searches without it.
@@ -226,6 +230,42 @@ impl Diary for Yazio {
         }
         ensure(is_valid_batch(ids.iter().copied()))?;
         self.http.write(Method::DELETE, CONSUMED_ITEMS, ids).await
+    }
+
+    /// Uses endpoints known only from the public yazio-mcp client, never verified live.
+    async fn measurements(&self, kind: Kind, date: Date) -> Result<Measurements, DiaryError> {
+        let query = [("date", date_query(date)?)];
+        match kind {
+            Kind::Weight => {
+                let values: wire::BodyValues = self.http.get(BODY_VALUES, &query).await?;
+                Ok(values.into_weights(date))
+            }
+            Kind::Training => {
+                let trainings: wire::Trainings = self.http.get(EXERCISES, &query).await?;
+                trainings.into_measurements(date)
+            }
+        }
+    }
+
+    /// Uses formats known only from the public yazio-mcp client, never verified live.
+    async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError> {
+        ensure(measurement.is_valid())?;
+        let path = match measurement.value.kind() {
+            Kind::Weight => BODY_VALUES,
+            Kind::Training => EXERCISES,
+        };
+        let body = wire::NewMeasurement::new(measurement);
+        self.http.write(Method::POST, path, &body).await
+    }
+
+    /// Uses endpoints known only from the public yazio-mcp client, never verified live.
+    async fn erase(&self, kind: Kind, id: Uuid) -> Result<(), DiaryError> {
+        ensure(!id.is_nil())?;
+        let path = match kind {
+            Kind::Weight => BODY_VALUES,
+            Kind::Training => TRAININGS,
+        };
+        self.http.write(Method::DELETE, path, &[id]).await
     }
 }
 

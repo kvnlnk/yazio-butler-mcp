@@ -1,4 +1,4 @@
-//! Journals written by version 1. Real processes are covered by the stdio tests.
+//! Journals written by versions 1 and 2. Real processes are covered by the stdio tests.
 use rusqlite::types::Value;
 
 use super::*;
@@ -23,7 +23,10 @@ const VERSION_1: &str = "
     ) STRICT;
     PRAGMA user_version = 1;";
 
-/// One version 1 request with the entries of [`two`].
+/// The exact schema of version 2. Never change it.
+const VERSION_2: &str = include_str!("../../../tests/fixtures/journal-v2.sql");
+
+/// A request from a previous journal version.
 struct Old {
     id: Uuid,
     entries: Vec<Entry>,
@@ -58,6 +61,44 @@ impl Old {
             .unwrap();
         }
         Self { id, entries }
+    }
+
+    /// A recipe and a quick entry, written with version 2 statements.
+    fn insert_v2(db: &Connection, settled: bool, undo: i64, seen: usize) -> Self {
+        let id = Uuid::new_v4();
+        let recipe_id = Uuid::new_v4();
+        let recipe = Entry {
+            item: Item::Recipe {
+                recipe_id,
+                portions: 0.125,
+            },
+            ..entry(1, 1.0, 1)
+        };
+        let quick = Entry {
+            item: Item::Quick {
+                name: "Cake".into(),
+                kcal: 250.5,
+                protein_g: Some(3.0),
+                carbs_g: None,
+                fat_g: Some(0.0),
+            },
+            ..entry(1, 1.0, 1)
+        };
+        db.execute(
+            "INSERT INTO requests VALUES (?1, ?2, ?3)",
+            params![id.to_string(), settled, undo],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO entries VALUES
+             (?1, ?2, 0, 'recipe', ?3, 0.125, NULL, NULL, NULL, NULL, NULL, 'lunch', '2026-01-01', ?4),
+             (?5, ?2, 1, 'quick', NULL, NULL, 'Cake', 250.5, 3.0, NULL, 0.0, 'lunch', '2026-01-01', ?6)",
+            params![recipe.id.to_string(), id.to_string(), recipe_id.to_string(), seen >= 1, quick.id.to_string(), seen >= 2],
+        ).unwrap();
+        Self {
+            id,
+            entries: vec![recipe, quick],
+        }
     }
 
     async fn replay(&self, journal: &Journal, diary: &Fake) -> Status {
@@ -97,14 +138,24 @@ fn dump(db: &Connection) -> Vec<Vec<Value>> {
 
 #[tokio::test]
 async fn version_1_requests_can_still_be_replayed_and_undone() {
+    replay_and_undo(VERSION_1, Old::insert).await;
+}
+
+#[tokio::test]
+async fn version_2_requests_can_still_be_replayed_and_undone() {
+    replay_and_undo(VERSION_2, Old::insert_v2).await;
+}
+
+async fn replay_and_undo(schema: &str, insert: fn(&Connection, bool, i64, usize) -> Old) {
     let (_dir, path) = temp();
-    let db = version_1(&path);
-    let applied = Old::insert(&db, false, 0, 2);
-    let open = Old::insert(&db, false, 0, 0);
-    let partial = Old::insert(&db, false, 0, 1);
-    let rejected = Old::insert(&db, true, 0, 0);
-    let undoing = Old::insert(&db, false, 1, 2);
-    let undone = Old::insert(&db, false, 2, 2);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(schema).unwrap();
+    let applied = insert(&db, false, 0, 2);
+    let open = insert(&db, false, 0, 0);
+    let partial = insert(&db, false, 0, 1);
+    let rejected = insert(&db, true, 0, 0);
+    let undoing = insert(&db, false, 1, 2);
+    let undone = insert(&db, false, 2, 2);
     drop(db);
 
     let diary = Fake::new();
@@ -115,6 +166,11 @@ async fn version_1_requests_can_still_be_replayed_and_undone() {
     ];
     *diary.stored.lock().unwrap() = visible.concat();
     let journal = Journal::open(&path).unwrap();
+    let weight = Measurement {
+        id: Uuid::new_v4(),
+        at: Date::new(2026, 1, 1).unwrap().at(12, 0, 0, 0),
+        value: butler_core::track::Value::Weight { kg: 80.0 },
+    };
     for (old, expected) in [
         (&applied, Status::Applied),
         (&open, Status::Unconfirmed),
@@ -126,6 +182,8 @@ async fn version_1_requests_can_still_be_replayed_and_undone() {
         assert_eq!(journal.undo_entries(old.id).unwrap(), old.entries);
         assert_eq!(old.replay(&journal, &diary).await, expected);
         let other = journal.submit(&diary, old.id, &[entry(1, 9.0, 1)]).await;
+        assert_eq!(other, Err(JournalError::Conflict));
+        let other = journal.submit_measurement(&diary, old.id, &weight).await;
         assert_eq!(other, Err(JournalError::Conflict));
     }
 
@@ -148,6 +206,16 @@ async fn version_1_requests_can_still_be_replayed_and_undone() {
     }
     assert!(diary.stored().is_empty());
     assert_eq!(diary.adds(), 0);
+    let id = Uuid::new_v4();
+    let receipt = journal
+        .submit_measurement(&diary, id, &weight)
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, Status::Applied);
+    assert_eq!(
+        journal.undo(&diary, id).await.unwrap().status,
+        Status::Undone
+    );
 }
 
 #[test]
@@ -157,7 +225,7 @@ fn an_upgraded_journal_equals_a_new_one_and_stays_as_it_is() {
     Old::insert(&db, false, 0, 1);
     drop(Journal::open(&path).unwrap());
     let upgraded = dump(&db);
-    assert_eq!(upgraded[0], [Value::Integer(2)]);
+    assert_eq!(upgraded[0], [Value::Integer(3)]);
     assert_eq!(
         number(&db, "SELECT count(*) FROM pragma_foreign_key_check"),
         0
@@ -197,8 +265,24 @@ fn a_failure_in_the_middle_of_an_upgrade_keeps_version_1() {
 }
 
 #[test]
+fn running_out_of_space_during_upgrade_keeps_version_2() {
+    let (_dir, path) = temp();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(VERSION_2).unwrap();
+    let old = Old::insert_v2(&db, false, 0, 2);
+    let before = std::fs::read(&path).unwrap();
+    // Allow the first page of the new table, but no space for both unique indexes.
+    let pages = number(&db, "PRAGMA page_count");
+    db.pragma_update(None, "max_page_count", pages + 1).unwrap();
+    assert_eq!(Journal::init(db).err(), Some(JournalError::Storage));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.undo_entries(old.id).unwrap(), old.entries);
+}
+
+#[test]
 fn newer_or_invalid_versions_are_refused_and_left_alone() {
-    for version in [3, 99, -1] {
+    for version in [4, 99, -1] {
         let (_dir, path) = temp();
         drop(Journal::open(&path).unwrap());
         let db = Connection::open(&path).unwrap();

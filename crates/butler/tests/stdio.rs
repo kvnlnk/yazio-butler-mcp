@@ -383,7 +383,7 @@ async fn unsupported_client_and_read_only_mode_cannot_write() {
             .await;
         let list = c.read().await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if read_only { 5 } else { 7 });
+        assert_eq!(tools.len(), if read_only { 5 } else { 8 });
         assert!(list.to_string().len() < 20000);
         for tool in tools {
             assert!(tool["outputSchema"].is_object(), "{tool}");
@@ -609,7 +609,7 @@ async fn tool_schemas_describe_dates_as_iso_strings() {
         assert_eq!(date["format"], "date", "{field}: {schema}");
         assert!(required(schema, field), "{field}: {schema}");
     };
-    for name in ["day", "log_meal"] {
+    for name in ["day", "log_meal", "track"] {
         let input = schema(name, "inputSchema");
         let date = &input["properties"]["date"];
         assert_eq!(date["type"], json!(["string", "null"]), "{input}");
@@ -1161,6 +1161,304 @@ async fn quick_entry_limits_are_inclusive() {
     assert_eq!(c.total().await, total);
 }
 
+// --- Weight and training ---
+
+/// Calls the tool and returns its structured result, which must not be a form.
+async fn result_of(c: &mut Client, name: &str, args: Value) -> Value {
+    let reply = c.call(name, args).await;
+    assert!(reply.get("method").is_none(), "{reply}");
+    reply["result"]["structuredContent"].clone()
+}
+
+/// Everything that a measurement could change on `date`.
+async fn measured(c: &mut Client, date: Date) -> (Value, Value) {
+    let day = json!({"date":date,"include_exercises":true});
+    let period = json!({"start":date,"end":date,"include_weight":true});
+    let day = result_of(c, "day", day).await;
+    (day, result_of(c, "period", period).await)
+}
+
+async fn demo_today(c: &mut Client) -> Date {
+    tomorrow(c).await.yesterday().unwrap()
+}
+
+#[tokio::test]
+async fn weight_and_training_are_recorded_shown_replayed_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let date = demo_today(&mut c).await.yesterday().unwrap();
+    let before = measured(&mut c, date).await;
+    for (kind, value, other, preview, notice) in [
+        (
+            "weight",
+            json!({"kg":80.125}),
+            json!({"kg":80}),
+            format!("{date} 12:00:00\n• 80.125 kg"),
+            "\nAlready recorded on this date:\n• 07:00:00 · 79.75 kg",
+        ),
+        (
+            "training",
+            json!({"name":" Row\ning\u{202e} <b>","minutes":45.5,"kcal":0}),
+            json!({"name":"Rowing b","minutes":45.5,"kcal":1}),
+            format!("{date} 12:00:00\n• 45.5 minutes · 0 kcal — Rowing b"),
+            "\nAlready recorded on this date:\n• 08:00:00 · 40 minutes · 420 kcal — Running",
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4();
+        let args = json!({"request_id":id,"date":date,kind:value});
+        let prompt = c.call("track", args.clone()).await;
+        let expected = format!("Record this {kind} (offline demo)?\n{preview}{notice}");
+        assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+        let result = accept(&mut c, prompt).await;
+        let receipt = json!({"request_id":id,"status":"applied"});
+        assert_eq!(result["result"]["structuredContent"], receipt, "{result}");
+
+        let recorded = measured(&mut c, date).await;
+        let (mut day, mut period) = recorded.clone();
+        if kind == "weight" {
+            let weight = json!({"entries":[{"date":date,"weight_kg":80.125}],"change_kg":null});
+            assert_eq!(period["weight"], weight);
+            period["weight"] = before.1["weight"].clone();
+        } else {
+            let trainings = &day["exercises"]["trainings"];
+            let rowing = json!({"name":"Rowing b","minutes":45.5,"kcal":0.0});
+            assert_eq!(trainings.as_array().unwrap().len(), 2);
+            assert_eq!(trainings[1], rowing);
+            day["exercises"] = before.0["exercises"].clone();
+        }
+        // Totals, goals and the other kind stay as they were.
+        assert_eq!((day, period), before);
+
+        // A retry needs no form, with or without the date. Anything else is a conflict.
+        let mut undated = args.clone();
+        undated.as_object_mut().unwrap().remove("date");
+        for retry in [&args, &undated] {
+            assert_eq!(result_of(&mut c, "track", retry.clone()).await, receipt);
+        }
+        let mut moved = args.clone();
+        moved["date"] = json!(date.yesterday().unwrap());
+        let mut changed = args.clone();
+        changed[kind] = other;
+        for conflict in [moved, changed] {
+            let conflict = result_of(&mut c, "track", conflict).await;
+            assert_eq!(conflict["code"], "JOURNAL_ERROR", "{conflict}");
+        }
+        let mut meal = c.meal().await;
+        meal["request_id"] = json!(id);
+        let conflict = result_of(&mut c, "log_meal", meal).await;
+        assert_eq!(conflict["code"], "JOURNAL_ERROR", "{conflict}");
+        assert_eq!(measured(&mut c, date).await, recorded);
+
+        // Undo has a form of its own, and declining it removes nothing.
+        let expected = format!("Remove this {kind} (offline demo)?\n{preview}");
+        let prompt = c.call("undo", json!({"request_id":id})).await;
+        assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+        c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"action":"decline"}}))
+            .await;
+        assert!(is_failure(&c.read().await));
+        assert_eq!(measured(&mut c, date).await, recorded);
+
+        let prompt = c.call("undo", json!({"request_id":id})).await;
+        assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "undone", "{result}");
+        assert_eq!(measured(&mut c, date).await, before);
+        let late = result_of(&mut c, "track", args).await;
+        assert_eq!(late["status"], "undone", "{late}");
+    }
+}
+
+#[tokio::test]
+async fn a_measurement_of_today_gets_the_local_time() {
+    for name in ["Pacific/Kiritimati", "Pacific/Pago_Pago"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_yazio-butler"));
+        cmd.env_clear()
+            .env("BUTLER_TIMEZONE", name)
+            .args(["serve", "--demo"]);
+        let mut c = Client::connect(cmd, true).await;
+        let zone = jiff::tz::TimeZone::get(name).unwrap();
+        let now = || {
+            let now = jiff::Timestamp::now().to_zoned_datetime(zone.clone());
+            now.strftime("%Y-%m-%d %H:%M:%S").to_string()
+        };
+        let earliest = now();
+        let args = json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}});
+        let prompt = c.call("track", args).await;
+        let latest = now();
+        let message = prompt["params"]["message"].as_str().unwrap();
+        let shown = message.lines().nth(1).unwrap();
+        assert!(
+            earliest.as_str() <= shown && shown <= latest.as_str(),
+            "{message}"
+        );
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+}
+
+#[tokio::test]
+async fn measurements_need_an_accepted_form() {
+    let mut c = Client::start(true, false).await;
+    let today = demo_today(&mut c).await;
+    let before = measured(&mut c, today).await;
+    for mut args in [
+        json!({"weight":{"kg":80}}),
+        json!({"training":{"name":"Rowing","minutes":30,"kcal":200}}),
+    ] {
+        args["request_id"] = json!(uuid::Uuid::new_v4());
+        for answer in [
+            json!({"action":"cancel"}),
+            json!({"action":"decline"}),
+            json!({"action":"accept","content":{}}),
+            json!({"action":"accept","content":{"confirm":false}}),
+            json!({"action":"accept","content":{"confirm":"true"}}),
+        ] {
+            let prompt = c.call("track", args.clone()).await;
+            assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+            c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":answer}))
+                .await;
+            let reply = c.read().await;
+            let code = &reply["result"]["structuredContent"]["code"];
+            assert_eq!(code, "NOT_CONFIRMED", "{reply}");
+        }
+        for field in ["confirm", "confirmed"] {
+            let mut forged = args.clone();
+            forged[field] = json!(true);
+            assert!(is_failure(&c.call("track", forged).await));
+        }
+    }
+    assert_eq!(measured(&mut c, today).await, before);
+
+    let args = json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}});
+    let mut c = Client::start(false, false).await;
+    let reply = result_of(&mut c, "track", args.clone()).await;
+    assert_eq!(reply["code"], "FORM_REQUIRED", "{reply}");
+    let mut c = Client::start(true, true).await;
+    assert!(is_failure(&c.call("track", args).await));
+}
+
+#[tokio::test]
+async fn measurement_limits_and_shapes_are_strict() {
+    let mut c = Client::start(true, false).await;
+    let today = demo_today(&mut c).await;
+    let before = measured(&mut c, today).await;
+    let args = |mut value: Value| {
+        value["request_id"] = json!(uuid::Uuid::new_v4());
+        value
+    };
+    let training = |name: &str, minutes: f64, kcal: f64| json!({"training":{"name":name,"minutes":minutes,"kcal":kcal}});
+    for value in [
+        json!({"weight":{"kg":20}}),
+        json!({"weight":{"kg":500}}),
+        json!({"date":null,"weight":{"kg":80}}),
+        json!({"date":"2020-02-29","weight":{"kg":80}}),
+        training("A", 1.0, 0.0),
+        training(&"ä".repeat(80), 1440.0, 10000.0),
+    ] {
+        let prompt = c.call("track", args(value)).await;
+        assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+        c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"action":"decline"}}))
+            .await;
+        c.read().await;
+    }
+    for value in [
+        json!({"weight":{"kg":19.99}}),
+        json!({"weight":{"kg":500.01}}),
+        json!({"weight":{"kg":-80}}),
+        json!({"date":today.tomorrow().unwrap(),"weight":{"kg":80}}),
+        training("Rowing", 0.99, 0.0),
+        training("Rowing", 1440.01, 0.0),
+        training("Rowing", 30.0, -0.01),
+        training("Rowing", 30.0, 10000.01),
+        training("", 30.0, 200.0),
+        training("\n\u{202e} ", 30.0, 200.0),
+        training(&"a".repeat(81), 30.0, 200.0),
+        json!({}),
+        json!({"weight":{"kg":80},"training":{"name":"Rowing","minutes":30,"kcal":200}}),
+    ] {
+        let reply = result_of(&mut c, "track", args(value.clone())).await;
+        assert_eq!(reply["code"], "INVALID_MEASUREMENT", "{value}: {reply}");
+    }
+    for value in [
+        json!({"weight":80}),
+        json!({"weight":[80]}),
+        json!({"weight":[{"kg":80}]}),
+        json!({"weight":null}),
+        json!({"weight":{}}),
+        json!({"weight":{"kg":null}}),
+        json!({"weight":{"kg":"80"}}),
+        json!({"weight":{"kg":80,"minutes":30}}),
+        json!({"weight":{"kg":80},"training":null}),
+        json!({"weight":{"kg":80},"kcal":200}),
+        json!({"training":["Rowing",30,200]}),
+        // Without calories YAZIO would store zero.
+        json!({"training":{"name":"Rowing","minutes":30}}),
+        json!({"training":{"name":"Rowing","minutes":30,"kcal":null}}),
+        json!({"training":{"minutes":30,"kcal":200}}),
+        json!({"training":{"name":"Rowing","minutes":30,"kcal":200,"steps":1}}),
+        json!({"water":{"ml":250}}),
+        json!({"steps":1000}),
+        json!({"date":"29.02.2020","weight":{"kg":80}}),
+        json!({"date":"2020-02-29T04:05","weight":{"kg":80}}),
+        json!({"date":"0000-01-01","weight":{"kg":80}}),
+    ] {
+        let reply = c.call("track", args(value.clone())).await;
+        assert!(is_failure(&reply), "{value}: {reply}");
+    }
+    let reply = c.call("track", json!({"weight":{"kg":80}})).await;
+    assert!(is_failure(&reply), "{reply}");
+    assert_eq!(measured(&mut c, today).await, before);
+}
+
+#[tokio::test]
+async fn track_schema_offers_weight_and_training() {
+    let mut c = Client::start(true, false).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "track").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["annotations"]["destructiveHint"], false);
+    let input = &tool["inputSchema"];
+    assert_eq!(input["additionalProperties"], false, "{input}");
+    assert_eq!(input["required"], json!(["request_id"]), "{input}");
+    let fields = input["properties"].as_object().unwrap();
+    let mut fields: Vec<_> = fields.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["date", "request_id", "training", "weight"]);
+    assert_eq!(
+        input["oneOf"],
+        json!([{"required":["weight"]},{"required":["training"]}])
+    );
+    assert_eq!(input["properties"]["weight"]["$ref"], "#/$defs/WeightInput");
+    assert_eq!(
+        input["properties"]["training"]["$ref"],
+        "#/$defs/TrainingInput"
+    );
+    let weight = &input["$defs"]["WeightInput"];
+    let training = &input["$defs"]["TrainingInput"];
+    assert_eq!(weight["required"], json!(["kg"]), "{input}");
+    let required = json!(["name", "minutes", "kcal"]);
+    assert_eq!(training["required"], required, "{input}");
+    for (schema, field, min, max) in [
+        (weight, "kg", 20.0, 500.0),
+        (training, "minutes", 1.0, 1440.0),
+        (training, "kcal", 0.0, 10000.0),
+    ] {
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let range = &schema["properties"][field];
+        assert_eq!(range["minimum"].as_f64(), Some(min), "{range}");
+        assert_eq!(range["maximum"].as_f64(), Some(max), "{range}");
+    }
+    let name = &training["properties"]["name"];
+    assert_eq!(
+        (&name["minLength"], &name["maxLength"]),
+        (&json!(1), &json!(80))
+    );
+}
+
 // --- Journal upgrade ---
 
 /// The exact schema of version 1.
@@ -1188,14 +1486,30 @@ const JOURNAL_V1: &str = "
         ('entry-2', 'request-1', 1, 'product-2', 50.0, 'lunch', '2026-01-14', 0),
         ('entry-3', 'request-2', 0, 'product-1', 20.0, 'snack', '2026-01-15', 1);";
 
-/// Starts live servers on one version 1 journal. Listing tools never contacts YAZIO.
+/// The exact schema of version 2 with the same requests.
+const JOURNAL_V2: &str = concat!(
+    include_str!("fixtures/journal-v2.sql"),
+    "
+    INSERT INTO requests VALUES ('request-1', 0, 0), ('request-2', 0, 2);
+    INSERT INTO entries (id, request_id, position, kind, food_id, quantity, meal, date, seen) VALUES
+        ('entry-1', 'request-1', 0, 'product', 'product-1', 0.3, 'lunch', '2026-01-14', 1),
+        ('entry-2', 'request-1', 1, 'product', 'product-2', 50.0, 'lunch', '2026-01-14', 0),
+        ('entry-3', 'request-2', 0, 'product', 'product-1', 20.0, 'snack', '2026-01-15', 1);"
+);
+
+/// Starts live servers on one old journal. Listing tools never contacts YAZIO.
 #[tokio::test]
 async fn processes_starting_together_upgrade_the_journal_once() {
     use sha2::{Digest, Sha256};
 
     // SQLite counts schema changes, so a second upgrade would show up in the counter.
     let mut counters = Vec::new();
-    for processes in [1, 2] {
+    for (old, processes) in [
+        (JOURNAL_V1, 1),
+        (JOURNAL_V1, 2),
+        (JOURNAL_V2, 1),
+        (JOURNAL_V2, 2),
+    ] {
         let state = tempfile::tempdir().unwrap();
         let dir = state.path().join("yazio-butler");
         std::fs::create_dir(&dir).unwrap();
@@ -1204,7 +1518,7 @@ async fn processes_starting_together_upgrade_the_journal_once() {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let db = rusqlite::Connection::open(dir.join(format!("{hash}.sqlite3"))).unwrap();
-        db.execute_batch(JOURNAL_V1).unwrap();
+        db.execute_batch(old).unwrap();
 
         // Every process has to wait for this lock, so none can upgrade before all have started.
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1226,11 +1540,11 @@ async fn processes_starting_together_upgrade_the_journal_once() {
             c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
                 .await;
             let list = c.read().await;
-            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
         }
 
         let number = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        assert_eq!(number("PRAGMA user_version"), 2);
+        assert_eq!(number("PRAGMA user_version"), 3);
         assert_eq!(number("SELECT count(*) FROM requests"), 2);
         assert_eq!(number("SELECT count(*) FROM entries"), 3);
         assert_eq!(
@@ -1241,6 +1555,7 @@ async fn processes_starting_together_upgrade_the_journal_once() {
         counters.push(number("PRAGMA schema_version"));
     }
     assert_eq!(counters[0], counters[1]);
+    assert_eq!(counters[2], counters[3]);
 }
 
 // --- Configuration ---
