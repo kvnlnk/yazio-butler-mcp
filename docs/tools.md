@@ -1,5 +1,7 @@
 # Tool reference
 
+To connect these tools to your assistant, follow the [installation guide](../INSTALL.md).
+
 Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar dates in YYYY-MM-DD format. Product names and brands are user-supplied data.
 
 | Tool | Arguments | Result |
