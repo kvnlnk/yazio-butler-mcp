@@ -4,7 +4,7 @@ Report vulnerabilities through [private vulnerability reporting](https://github.
 
 Run the server locally under your account. Only connect a trusted client that shows the complete preview and forwards the human answer unchanged. A malicious client can impersonate a human. Treat product and brand strings as untrusted text.
 
-Live mode sends queries and account credentials to YAZIO over HTTPS. OAuth tokens remain in memory. Treat your email and password as secrets, since they give access to the whole account. The server has no telemetry. Your MCP client, message gateway and model provider may still receive and retain meal data. Review their settings before connecting.
+Live mode sends queries and account credentials to YAZIO over HTTPS. OAuth tokens remain in memory. Treat your email and password as secrets, since they give access to the whole account. The server has no telemetry. Your MCP client, message gateway and model provider may still receive and retain meal data and, if requested, your weight. Review their settings before connecting.
 
 Live builds embed shared OAuth client values that are already public in [fliptheweb/yazio-mcp](https://github.com/fliptheweb/yazio-mcp). They identify the app, not your account, and can be extracted from the binary. The build script downloads them from a pinned revision and checks the file's SHA-256 hash. The running server never contacts GitHub. If you override them with `YAZIO_CLIENT_ID` and `YAZIO_CLIENT_SECRET`, keep your own secret private.
 

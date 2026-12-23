@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use butler_core::{
-    Day, DayTotals, Diary, DiaryError, Entry, Meal, Product,
+    Day, DayTotals, Diary, DiaryError, Entry, Meal, Product, Weighing,
     intake::Intakes,
     recent::{MAX_ENTRIES, RecentFoods, rank},
 };
@@ -29,6 +29,7 @@ const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
 const LATEST_ITEMS: &str = "/user/consumed-items/latest";
 const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
+const WEIGHT: &str = "/user/bodyvalues/weight";
 
 /// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
 /// YAZIO may refuse searches without it.
@@ -114,6 +115,13 @@ impl Diary for Yazio {
         let query = [("start", date_query(start)?), ("end", date_query(end)?)];
         let rows: Vec<wire::DailyNutrients> = self.http.get(NUTRIENTS_DAILY, &query).await?;
         rows.into_iter().map(|row| row.into_totals()).collect()
+    }
+
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live.
+    async fn weighings(&self, start: Date, end: Date) -> Result<Vec<Weighing>, DiaryError> {
+        let query = [("start", date_query(start)?), ("end", date_query(end)?)];
+        let rows: Vec<wire::Weight> = self.http.get(WEIGHT, &query).await?;
+        rows.into_iter().map(|row| row.into_weighing()).collect()
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Product>, DiaryError> {

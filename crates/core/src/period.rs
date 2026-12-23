@@ -1,13 +1,16 @@
 //! Review a short range of days. Only logged days before today count towards the summary.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use jiff::{ToSpan, civil::Date};
 use serde::Serialize;
 
-use crate::{DayTotals, Diary, DiaryError, Nutrition};
+use crate::{DayTotals, Diary, DiaryError, Nutrition, Weighing};
 
 /// Longest accepted period, counting both boundaries.
 pub const MAX_DAYS: usize = 31;
+
+/// Plausible body weights. Anything else suggests another unit or a broken response.
+const WEIGHT_KG: RangeInclusive<f64> = 20.0..=500.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeriodError {
@@ -49,6 +52,21 @@ pub struct PeriodSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct WeightEntry {
+    #[schemars(with = "String", extend("format" = "date"))]
+    pub date: Date,
+    pub weight_kg: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct Weight {
+    /// Last measurement of each measured day.
+    pub entries: Vec<WeightEntry>,
+    /// First to last entry. Null below two.
+    pub change_kg: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct Period {
     #[schemars(with = "String", extend("format" = "date"))]
     pub start: Date,
@@ -58,14 +76,18 @@ pub struct Period {
     /// Goal on the end date, applied to every day. It is not historical.
     pub protein_goal_g: Option<f64>,
     pub summary: PeriodSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>,
 }
 
-/// Validates the range, then makes at most two diary reads. `today` is the user's local date.
+/// Validates the range, then makes at most two diary reads, or three with `include_weight`.
+/// `today` is the user's local date.
 pub async fn review(
     diary: &dyn Diary,
     start: Date,
     end: Date,
     today: Date,
+    include_weight: bool,
 ) -> Result<Period, PeriodError> {
     let dates = dates(start, end, today)?;
     let rows = by_date(diary.nutrients_daily(start, end).await?, start, end)?;
@@ -87,12 +109,18 @@ pub async fn review(
         })
         .collect();
     let summary = summarize(&days, protein_goal_g)?;
+    let weight = if include_weight {
+        Some(weigh(diary.weighings(start, end).await?, start, end)?)
+    } else {
+        None
+    };
     Ok(Period {
         start,
         end,
         days,
         protein_goal_g,
         summary,
+        weight,
     })
 }
 
@@ -139,6 +167,34 @@ fn by_date(
     Ok(known)
 }
 
+/// Checks every row, even those that a later measurement on the same day replaces.
+fn weigh(rows: Vec<Weighing>, start: Date, end: Date) -> Result<Weight, DiaryError> {
+    let mut last: BTreeMap<Date, Weighing> = BTreeMap::new();
+    for row in rows {
+        let date = row.at.date();
+        if !(start..=end).contains(&date) || !WEIGHT_KG.contains(&row.kg) {
+            return Err(DiaryError::InvalidResponse);
+        }
+        let known = last.entry(date).or_insert(row);
+        // At the same time, the row listed later wins.
+        if row.at >= known.at {
+            *known = row;
+        }
+    }
+    let entries: Vec<_> = last
+        .into_iter()
+        .map(|(date, row)| WeightEntry {
+            date,
+            weight_kg: row.kg,
+        })
+        .collect();
+    let change_kg = match entries.as_slice() {
+        [first, .., last] => Some(last.weight_kg - first.weight_kg),
+        _ => None,
+    };
+    Ok(Weight { entries, change_kg })
+}
+
 fn summarize(days: &[PeriodDay], protein_goal: Option<f64>) -> Result<PeriodSummary, DiaryError> {
     let logged: Vec<Nutrition> = days
         .iter()
@@ -182,7 +238,9 @@ mod tests {
     struct Fake {
         rows: Vec<DayTotals>,
         protein_goal: Option<f64>,
+        weighings: Vec<Weighing>,
         reads: AtomicUsize,
+        weight_reads: AtomicUsize,
     }
 
     #[async_trait]
@@ -203,6 +261,10 @@ mod tests {
         async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
             self.reads.fetch_add(1, SeqCst);
             Ok(self.rows.clone())
+        }
+        async fn weighings(&self, _: Date, _: Date) -> Result<Vec<Weighing>, DiaryError> {
+            self.weight_reads.fetch_add(1, SeqCst);
+            Ok(self.weighings.clone())
         }
         async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
             unreachable!()
@@ -248,7 +310,9 @@ mod tests {
         Fake {
             rows,
             protein_goal,
+            weighings: vec![],
             reads: AtomicUsize::new(0),
+            weight_reads: AtomicUsize::new(0),
         }
     }
 
@@ -262,7 +326,9 @@ mod tests {
             vec![row(10, 9000.0, 900.0), zero, row(7, 1000.0, 100.0)],
             Some(100.0),
         );
-        let period = review(&diary, day(7), day(10), day(10)).await.unwrap();
+        let period = review(&diary, day(7), day(10), day(10), false)
+            .await
+            .unwrap();
 
         let days: Vec<_> = period
             .days
@@ -302,7 +368,9 @@ mod tests {
             (day(10), DayStatus::InProgress),
             (day(11), DayStatus::Missing),
         ] {
-            let period = review(&diary, day(10), day(10), today).await.unwrap();
+            let period = review(&diary, day(10), day(10), today, false)
+                .await
+                .unwrap();
             assert_eq!(period.days.len(), 1);
             assert_eq!(period.days[0].status, status);
             assert_eq!(period.days[0].consumed, None);
@@ -328,12 +396,16 @@ mod tests {
             (too_early, day(10), PeriodError::TooLong),
             (Date::MIN, day(10), PeriodError::TooLong),
         ] {
-            assert_eq!(review(&diary, start, end, day(10)).await, Err(error));
+            let result = review(&diary, start, end, day(10), true).await;
+            assert_eq!(result, Err(error));
         }
         assert_eq!(diary.reads.load(SeqCst), 0);
+        assert_eq!(diary.weight_reads.load(SeqCst), 0);
 
         let longest = too_early.tomorrow().unwrap();
-        let period = review(&diary, longest, day(10), day(10)).await.unwrap();
+        let period = review(&diary, longest, day(10), day(10), false)
+            .await
+            .unwrap();
         assert_eq!(period.days.len(), MAX_DAYS);
         assert_eq!(period.days[0].date, longest);
         assert_eq!(period.days[MAX_DAYS - 1].date, day(10));
@@ -358,10 +430,96 @@ mod tests {
         ] {
             let diary = fake(rows.clone(), None);
             assert_eq!(
-                review(&diary, day(7), day(10), day(12)).await,
+                review(&diary, day(7), day(10), day(12), false).await,
                 Err(PeriodError::Diary(DiaryError::InvalidResponse)),
                 "{rows:?}"
             );
+        }
+    }
+
+    fn weighing(n: i8, hour: i8, kg: f64) -> Weighing {
+        Weighing {
+            at: day(n).at(hour, 0, 0, 0),
+            kg,
+        }
+    }
+
+    /// Reviews days 7 to 10 with these measurements.
+    async fn weight(weighings: Vec<Weighing>) -> Result<Weight, PeriodError> {
+        let diary = Fake {
+            weighings,
+            ..fake(vec![], None)
+        };
+        let period = review(&diary, day(7), day(10), day(10), true).await?;
+        assert_eq!(diary.reads.load(SeqCst), 2);
+        assert_eq!(diary.weight_reads.load(SeqCst), 1);
+        Ok(period.weight.unwrap())
+    }
+
+    #[tokio::test]
+    async fn weight_is_read_only_on_request() {
+        let diary = fake(vec![], None);
+        let period = review(&diary, day(7), day(10), day(10), false).await;
+        assert_eq!(period.unwrap().weight, None);
+        assert_eq!(diary.weight_reads.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn weight_keeps_the_last_measurement_of_each_day_in_order() {
+        let several = vec![
+            weighing(10, 7, 79.5),
+            weighing(8, 12, 82.0),
+            weighing(8, 21, 81.0),
+            weighing(8, 6, 83.0),
+            weighing(7, 22, 80.0),
+            weighing(7, 7, 90.0),
+        ];
+        let one_day = vec![weighing(8, 21, 81.0), weighing(8, 6, 83.0)];
+        let unchanged = vec![weighing(7, 7, 80.0), weighing(9, 7, 80.0)];
+        let same_time = vec![weighing(9, 7, 80.0), weighing(9, 7, 81.0)];
+        for (rows, entries, change_kg) in [
+            (several, vec![(7, 80.0), (8, 81.0), (10, 79.5)], Some(-0.5)),
+            (one_day, vec![(8, 81.0)], None),
+            (vec![], vec![], None),
+            (unchanged, vec![(7, 80.0), (9, 80.0)], Some(0.0)),
+            (same_time, vec![(9, 81.0)], None),
+        ] {
+            let entries = entries
+                .into_iter()
+                .map(|(n, weight_kg)| WeightEntry {
+                    date: day(n),
+                    weight_kg,
+                })
+                .collect();
+            assert_eq!(weight(rows).await, Ok(Weight { entries, change_kg }));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_measurement_must_be_in_range_and_plausible() {
+        let limits = vec![weighing(7, 0, 20.0), weighing(10, 23, 500.0)];
+        assert_eq!(weight(limits).await.unwrap().change_kg, Some(480.0));
+
+        for bad in [
+            weighing(6, 23, 80.0),
+            weighing(11, 0, 80.0),
+            weighing(8, 7, 19.99),
+            weighing(8, 7, 500.01),
+            weighing(8, 7, -80.0),
+            weighing(8, 7, f64::NAN),
+            weighing(8, 7, f64::INFINITY),
+        ] {
+            // The good row is later, so a bad one on the same day would not be shown.
+            for rows in [
+                vec![bad, weighing(8, 20, 80.0)],
+                vec![weighing(8, 20, 80.0), bad],
+            ] {
+                assert_eq!(
+                    weight(rows).await,
+                    Err(PeriodError::Diary(DiaryError::InvalidResponse)),
+                    "{bad:?}"
+                );
+            }
         }
     }
 }

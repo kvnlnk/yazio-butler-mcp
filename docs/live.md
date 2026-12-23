@@ -38,6 +38,8 @@ A checked item has passed on that one account, except for the client items, whic
 - [x] Confirm that `period` includes a known logged date as `start`, as `end` and as the only day. Check that dates without entries are `missing` and not zeros.
 - [x] Confirm that `protein_goal_g` matches the goal on the end date, and that today is `in_progress` and not averaged.
 - [ ] Find out what `energy_goal` means in the `period` response. Compare `kcal_goal` with the app's base goal and its activity-adjusted goal.
+- [ ] Call `period` with `include_weight`. Confirm that the weight endpoint answers, that its dates have the form `YYYY-MM-DD HH:MM:SS` in local time and that values are in kilograms even if the app shows another unit.
+- [ ] Compare `weight` with the app for a day with several measurements, for measurements on `start` and `end`, for a single measured day and for a range without any. Check that nothing outside the range is returned.
 - [x] Call `day` with `include_entries` for a product, a recipe with a fractional portion and a quick entry with only calories. Check that `entries_complete` is true and that totals count the quick entry once.
 - [ ] Compare the names, amounts, portions and nutrients of single entries with the app.
 - [ ] Compare the nutrients of a recipe, including their per-portion basis, with an independent source such as its label.

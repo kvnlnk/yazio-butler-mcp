@@ -4,6 +4,7 @@
 
 - Added local stdio tools for daily totals, food search, meal logging and undo.
 - Added a read-only `period` tool that reviews up to 31 days in one call. On one account, a live week matched the individual days. The demo diary now includes a few earlier days.
+- Added `include_weight` to `period`. It lists the last weight of each measured day and the change between the first and last of them. Results without the flag are unchanged. It has only been tested with synthetic data.
 - Added `include_entries` to `day`. It lists products, recipes and quick entries so that product entries can be repeated with `log_meal`. All three kinds have been read live on one account.
 - Added a read-only `recent_foods` tool for meal ideas. It ranks up to 15 products from the last 100 diary entries, optionally for one meal. Sampled live results matched the diary on one account.
 - The `log_meal` form now notes products already logged for the same date and meal, with their amounts. The notice never blocks the addition. If the diary cannot be read, no form is shown and nothing is written.

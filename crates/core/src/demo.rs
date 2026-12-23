@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::intake::{Intake, Intakes};
 use crate::recent::{Logged, RecentFood, RecentFoods, rank};
-use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit};
+use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit, Weighing};
 
 const fn fixture_id(n: u128) -> Uuid {
     Uuid::from_u128(0x00000000_0000_4000_8000_000000000000 | n)
@@ -37,15 +37,20 @@ const SAMPLE: [(i64, Meal, Uuid, f64); 10] = [
     (4, Meal::Breakfast, MILK, 300.0),
 ];
 
+/// Days before today, hour and kilograms. Two are on one day, and the order is mixed on purpose.
+const WEIGHTS: [(i64, i8, f64); 4] = [(1, 7, 79.75), (4, 20, 81.0), (4, 7, 80.25), (6, 7, 80.5)];
+
 struct Food {
     product: Product,
     aliases: &'static str,
 }
 
-/// In-memory [`Diary`] with a small catalogue, one breakfast on `today` and a few earlier meals.
+/// In-memory [`Diary`] with a small catalogue, one breakfast on `today`, a few earlier meals and
+/// some weight measurements.
 pub struct Demo {
     foods: Vec<Food>,
     entries: Mutex<Vec<Entry>>,
+    weighings: Vec<Weighing>,
 }
 
 impl Demo {
@@ -62,9 +67,20 @@ impl Demo {
                 })
             })
             .collect();
+        let weighings = WEIGHTS
+            .into_iter()
+            .filter_map(|(days_ago, hour, kg)| {
+                let date = today.checked_sub(days_ago.days()).ok()?;
+                Some(Weighing {
+                    at: date.at(hour, 0, 0, 0),
+                    kg,
+                })
+            })
+            .collect();
         Self {
             foods: catalogue(),
             entries: Mutex::new(entries),
+            weighings,
         }
     }
 
@@ -118,6 +134,11 @@ impl Diary for Demo {
             });
         }
         Ok(rows)
+    }
+
+    async fn weighings(&self, start: Date, end: Date) -> Result<Vec<Weighing>, DiaryError> {
+        let inside = |row: &&Weighing| (start..=end).contains(&row.at.date());
+        Ok(self.weighings.iter().filter(inside).copied().collect())
     }
 
     /// Every query word must start a word of the name or an alias.

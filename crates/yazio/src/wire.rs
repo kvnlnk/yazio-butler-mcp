@@ -1,5 +1,5 @@
 //! YAZIO's JSON shapes and their validated conversion to diary types.
-use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit};
+use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit, Weighing};
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,6 +132,22 @@ impl DailyNutrients {
             },
             kcal_goal: self.energy_goal,
         })
+    }
+}
+
+/// One measurement, with a time of day in `date` and kilograms in `value`.
+#[derive(Deserialize)]
+pub struct Weight {
+    date: String,
+    value: f64,
+}
+
+impl Weight {
+    /// Checks the date format only. The period review validates dates and values together.
+    pub fn into_weighing(self) -> Result<Weighing, DiaryError> {
+        let at =
+            DateTime::strptime(DATE_TIME, &self.date).map_err(|_| DiaryError::InvalidResponse)?;
+        Ok(Weighing { at, kg: self.value })
     }
 }
 

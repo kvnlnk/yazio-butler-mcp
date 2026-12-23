@@ -4,7 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use butler_core::{Day, DayTotals, Meal, Product, intake::Intakes, recent::RecentFoods};
+use butler_core::{Day, DayTotals, Meal, Product, Weighing, intake::Intakes, recent::RecentFoods};
 use jiff::civil::Date;
 use tempfile::TempDir;
 
@@ -80,6 +80,9 @@ impl Diary for Fake {
         unreachable!()
     }
     async fn nutrients_daily(&self, _: Date, _: Date) -> Result<Vec<DayTotals>, DiaryError> {
+        unreachable!()
+    }
+    async fn weighings(&self, _: Date, _: Date) -> Result<Vec<Weighing>, DiaryError> {
         unreachable!()
     }
     async fn search(&self, _: &str) -> Result<Vec<Product>, DiaryError> {
