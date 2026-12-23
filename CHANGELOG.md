@@ -16,7 +16,8 @@
 - The local journal now stores meals and measurements in version 3. It upgrades versions 1 and 2 on the first start with writes enabled. Earlier operations can still be checked and undone. Stop all servers and [copy the journal](SECURITY.md#update-the-journal) before updating, because older versions refuse the new format.
 - Recipes in `day` with `include_entries` now include their `recipe_id`.
 - The `log_meal` form now notes products already logged for the same date and meal, with their amounts. The notice never blocks the addition. If the diary cannot be read, no form is shown and nothing is written.
-- Added a [Claude Code guide](docs/claude-code.md) and an error reference. The optional skill now has short workflows for a weekly review, repeating a meal, adding a missed meal and dinner ideas. The weekly review reports today separately from the averages. The demo has been tested with Claude Code 2.1.355. Live use through it is still unverified.
+- Added a [Claude Code guide](docs/claude-code.md) and an error reference. The optional skill now has short workflows, such as a weekly review, repeating a meal, adding a missed meal and dinner ideas. The weekly review reports today separately from the averages. The demo has been tested with Claude Code 2.1.355. Live use through it is still unverified.
+- The skill now also covers logging a recipe, and its repeated rules are merged. The guides describe Remote Control from a phone, where Butler's forms are still untested, and how water totals are written and undone.
 - Added a synthetic diary and standalone preview for account-free testing.
 - Added opt-in live writes with form confirmation and a local SQLite operation journal.
 - Added live setup with only a YAZIO email and password for binaries built with `scripts/build-live.py`. A custom OAuth client remains optional. Login has worked on one account.

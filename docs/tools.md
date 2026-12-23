@@ -244,11 +244,15 @@ An error on a repeated request says nothing about the original attempt. Never us
 
 | Status | What to tell the user |
 | --- | --- |
-| `applied` | All entries have been observed in the diary. |
+| `applied` | All entries, or the new water total, have been observed in the diary. |
 | `partial` | Only some were observed. Inspect the diary before making another change. |
 | `unconfirmed` | The outcome is unknown. Recheck using the original request. |
 | `rejected` | The add was refused. Check the account and diary before attempting a new request. |
-| `undone` | The operation has been removed on the original date. A replay will not restore it. |
+| `undone` | The entries or measurement are gone from the original date, or the previous water total was observed. A replay will not restore them. |
 | `undo_unconfirmed` | The undo could not be verified. Check the original date for moved entries, the water total or delayed updates. Do not repeat the change with a new ID. |
 
-The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal, so check the [duplicate notice](#duplicate-notice) before confirming. A replay checks a historical operation, so use `day` for current totals. If an original product or recipe becomes unavailable, for example because the recipe was deleted, undo or replay may fail. Check the app manually in that case. Before updating Butler, read [how to update the journal](../SECURITY.md#update-the-journal).
+The journal protects one request ID in one installation. It cannot infer that two different IDs mean the same meal, so check the [duplicate notice](#duplicate-notice) before confirming. A replay checks a historical operation, so use `day` for current totals. If an original product or recipe becomes unavailable, for example because the recipe was deleted, undo or replay may fail. Check the app manually in that case.
+
+The YAZIO app may keep the item list of a day from the first time it shows that day. New entries then count in the totals but have no row until you sign out and in again. This is an [observation by yazio-mcp](https://github.com/fliptheweb/yazio-mcp/blob/51b057b/README.md) that Butler has not verified. A missing row alone is no reason to log the entry again.
+
+Before updating Butler, read [how to update the journal](../SECURITY.md#update-the-journal).

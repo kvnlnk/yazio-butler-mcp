@@ -90,6 +90,7 @@ The following checks cover meals and the journal.
 - [ ] Log a quick entry with 0 kcal and one with a name of 80 characters. Check that YAZIO neither refuses nor shortens them.
 - [ ] Log a product, a recipe and a quick entry together. Check that a replay changes nothing and that one undo removes all three.
 - [ ] Change the name, calories or a macro of a logged quick entry in the app. Check that undo refuses to remove anything.
+- [ ] Open a day in the app before logging to it. Check whether the new entry counts in the totals without a row, as [observed by yazio-mcp](https://github.com/fliptheweb/yazio-mcp/blob/51b057b/README.md), and whether signing out and in again shows it. Do not log it again.
 - [ ] Update journals from versions 1 and 2 to version 3 after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
 
 ### Clients
@@ -97,6 +98,8 @@ The following checks cover meals and the journal.
 - [x] Try the offline [Claude Code walkthrough](claude-code.md#start-with-a-synthetic-diary), confirming an addition and its undo. Passed with Claude Code 2.1.355 and the demo.
 - [x] Decline an addition in Claude Code. Check for `NOT_CONFIRMED`, unchanged demo entries and totals, and no retry. Passed with Claude Code 2.1.355 and the demo.
 - [ ] Try the offline [Hermes walkthrough](hermes.md) on your client. Verify that every amount, product, date, meal and action is visible before a decision.
+- [ ] Try [Remote Control](claude-code.md#use-it-from-your-phone) with the demo. Read the daily totals on the phone, then request an addition and check whether Butler's form appears there and shows every item. Decline it. If no form appears, leave it unanswered for 120 seconds. In both cases, check for `NOT_CONFIRMED` and unchanged totals.
+- [ ] Only if the form appeared completely, confirm an addition and its undo on the phone with the demo.
 - [ ] Use a live account through Claude Code.
 - [ ] Use a live account through Hermes.
 - [ ] Document pass/fail results and client versions in the [compatibility issue](https://github.com/kvnlnk/yazio-butler-mcp/issues/1). Use synthetic reproductions for fixes.
@@ -105,4 +108,4 @@ The following checks cover meals and the journal.
 
 Product searches always send `sex=male`, the default of the public [yazio-mcp](https://github.com/fliptheweb/yazio-mcp) client. It is a fixed search parameter. The server neither reads nor changes the sex in your profile. If YAZIO refuses a request, the error names only the HTTP status, for example `request rejected (HTTP 422)`. Include that status in reports.
 
-If a response is ambiguous, inspect the app before any further change. Do not retry under a new ID simply because the first response was lost.
+If a response is ambiguous, inspect the app before any further change. A missing row there [can be outdated](tools.md#receipts), so compare the daily totals too. Do not retry under a new ID simply because the first response was lost.

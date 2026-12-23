@@ -17,7 +17,7 @@ mcp_servers:
 
 Restart the client. Check that the eight tools are available. Ask for today's totals, then ask to log 150 g of Skyr Natur as a snack. Decline once and check that the total stays at 369 kcal. Confirm on the second attempt to bring the total to 463.5 kcal. Ask the assistant to undo that request and confirm once more.
 
-Use `["serve", "--demo", "--read-only"]` to expose just the read tools. Copy [the optional skill](../skills/yazio-butler/SKILL.md) into `~/.hermes/skills/yazio-butler/SKILL.md` for tool-use guidance.
+Use `["serve", "--demo", "--read-only"]` to expose just the five read tools. Copy [the optional skill](../skills/yazio-butler/SKILL.md) into `~/.hermes/skills/yazio-butler/SKILL.md` for tool-use guidance. It covers weekly reviews with weight on request, training and steps, saved meals, recipes, eating out, repeated and missed meals, meal ideas, and recording weight, training or water.
 
 ## Connect a real account
 
