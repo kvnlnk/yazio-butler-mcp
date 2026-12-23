@@ -234,7 +234,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        Day, Entry, Meal, Product, exercise::Exercises, intake::Intakes, recent::RecentFoods,
+        Day, Entry, Meal, Product,
+        exercise::Exercises,
+        intake::Intakes,
+        recent::RecentFoods,
+        saved::{SavedFoods, SavedKind},
     };
 
     struct Fake {
@@ -284,6 +288,13 @@ mod tests {
             unreachable!()
         }
         async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+            unreachable!()
+        }
+        async fn saved_foods(
+            &self,
+            _: SavedKind,
+            _: Option<&str>,
+        ) -> Result<SavedFoods, DiaryError> {
             unreachable!()
         }
         async fn add(&self, _: &[Entry]) -> Result<(), DiaryError> {

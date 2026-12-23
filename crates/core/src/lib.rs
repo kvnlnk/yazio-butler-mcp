@@ -7,6 +7,7 @@ use uuid::Uuid;
 use exercise::Exercises;
 use intake::Intakes;
 use recent::RecentFoods;
+use saved::{SavedFoods, SavedKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -110,6 +111,13 @@ pub trait Diary: Send + Sync {
     /// Products of the latest entries, ordered by [`recent::rank`]. Unreadable entries and
     /// products are left out, while authentication errors fail the whole call.
     async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError>;
+    /// Up to [`saved::MAX_SAVED`] saved foods whose name passes the [`saved::NameFilter`].
+    /// Unreadable details leave a row incomplete, while authentication errors fail the whole call.
+    async fn saved_foods(
+        &self,
+        kind: SavedKind,
+        name: Option<&str>,
+    ) -> Result<SavedFoods, DiaryError>;
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError>;
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
 }
@@ -119,3 +127,4 @@ pub mod intake;
 pub mod period;
 pub mod preview;
 pub mod recent;
+pub mod saved;

@@ -31,7 +31,7 @@ enum Command {
         /// Use a fresh, in-memory diary.
         #[arg(long)]
         demo: bool,
-        /// Only expose day, period, find_food and recent_foods.
+        /// Only expose day, period, find_food, recent_foods and saved_foods.
         #[arg(long, conflicts_with = "allow_writes")]
         read_only: bool,
         /// Enable live writes with a client confirmation for each change.

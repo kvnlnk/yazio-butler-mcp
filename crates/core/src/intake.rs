@@ -63,6 +63,9 @@ pub struct Intake {
     /// Products only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_id: Option<Uuid>,
+    /// Recipes only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<Unit>,
     /// Products, in unit.
@@ -84,6 +87,7 @@ impl Intake {
             name: None,
             brand: None,
             product_id: None,
+            recipe_id: None,
             unit: None,
             amount: None,
             portions: None,
@@ -95,12 +99,19 @@ impl Intake {
     pub fn from_product(entry: &Entry, product: &Product) -> Self {
         Self {
             meal: Some(entry.meal),
+            ..Self::of_product(product, entry.amount)
+        }
+    }
+
+    /// An amount of a product that belongs to no diary meal.
+    pub fn of_product(product: &Product, amount: f64) -> Self {
+        Self {
             name: Some(product.name.clone()),
             brand: product.brand.clone(),
             product_id: Some(product.id),
             unit: Some(product.unit),
-            amount: Some(entry.amount),
-            nutrients: Nutrients::from(product.per_100).scaled(entry.amount / 100.0),
+            amount: Some(amount),
+            nutrients: Nutrients::from(product.per_100).scaled(amount / 100.0),
             ..Self::new(IntakeKind::Product)
         }
     }

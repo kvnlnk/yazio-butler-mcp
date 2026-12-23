@@ -7,6 +7,7 @@ use butler_core::{
     period::{self, Period, PeriodError},
     preview::{self, Portion, PreviewError},
     recent::RecentFoods,
+    saved::{SavedFoods, SavedKind},
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rmcp::{
@@ -69,6 +70,13 @@ struct Search {
 struct RecentQuery {
     /// Ignore other meals.
     meal: Option<Meal>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SavedQuery {
+    kind: SavedKind,
+    /// Only names with all of these words.
+    name: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -265,7 +273,14 @@ impl Butler {
         respond(self.diary.recent_foods(q.meal).await.map_err(Failure::from))
     }
 
-    /// Log one meal with product IDs from find_food, recent_foods or day. The client must confirm the complete preview.
+    /// Get up to 15 meals, own recipes or favorites saved in YAZIO. If complete is false, narrow by name. Product items can be passed to log_meal. log_meal cannot write recipe or quick items yet, so name them to the user.
+    #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<SavedFoods>())]
+    async fn saved_foods(&self, Parameters(q): Parameters<SavedQuery>) -> CallToolResult {
+        let saved = self.diary.saved_foods(q.kind, q.name.as_deref()).await;
+        respond(saved.map_err(Failure::from))
+    }
+
+    /// Log one meal with product IDs from find_food, recent_foods, saved_foods or day. The client must confirm the complete preview.
     #[tool(annotations(read_only_hint=false,destructive_hint=false),output_schema=schema_for_output::<Receipt>())]
     async fn log_meal(
         &self,
@@ -460,6 +475,13 @@ mod tests {
         async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
             Err(DiaryError::Unavailable)
         }
+        async fn saved_foods(
+            &self,
+            _: SavedKind,
+            _: Option<&str>,
+        ) -> Result<SavedFoods, DiaryError> {
+            Err(DiaryError::Authentication)
+        }
         async fn add(&self, _: &[Entry]) -> Result<(), DiaryError> {
             unreachable!()
         }
@@ -560,6 +582,18 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn saved_foods_report_diary_errors() {
+        let server = Butler::new(Arc::new(TotalsOnly::default()), None, TimeZone::UTC, true);
+        let query = serde_json::from_value(json!({"kind": "meals"})).unwrap();
+        let failed = server.saved_foods(Parameters(query)).await;
+        assert_eq!(failed.is_error, Some(true));
+        assert_eq!(
+            failed.structured_content,
+            Some(json!({"code": "DIARY_ERROR", "message": "authentication failed"}))
+        );
+    }
+
     #[test]
     fn local_date_changes_at_midnight_in_the_configured_zone() {
         let berlin = TimeZone::get("Europe/Berlin").unwrap();
@@ -636,6 +670,13 @@ mod tests {
             unreachable!()
         }
         async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
+            unreachable!()
+        }
+        async fn saved_foods(
+            &self,
+            _: SavedKind,
+            _: Option<&str>,
+        ) -> Result<SavedFoods, DiaryError> {
             unreachable!()
         }
         async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {

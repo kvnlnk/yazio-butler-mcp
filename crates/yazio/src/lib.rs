@@ -5,6 +5,7 @@
 //! unknown, and callers should read the diary before trying again.
 mod http;
 mod intakes;
+mod saved;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -17,6 +18,7 @@ use butler_core::{
     exercise::Exercises,
     intake::Intakes,
     recent::{MAX_ENTRIES, RecentFoods, rank},
+    saved::{SavedFoods, SavedKind},
 };
 use jiff::civil::Date;
 use reqwest::Method;
@@ -183,6 +185,16 @@ impl Diary for Yazio {
         Loader::new(&self.http, &mut cache)
             .recent_foods(rank(entries, meal), complete)
             .await
+    }
+
+    /// Uses endpoints known only from the public yazio-mcp client, never verified live. Keeps
+    /// nothing afterwards, and the name never leaves this process.
+    async fn saved_foods(
+        &self,
+        kind: SavedKind,
+        name: Option<&str>,
+    ) -> Result<SavedFoods, DiaryError> {
+        saved::read(&self.http, kind, name).await
     }
 
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {

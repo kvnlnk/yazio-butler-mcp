@@ -138,6 +138,13 @@ impl Http {
         self.read(self.request(Method::GET, path)).await
     }
 
+    /// Like [`Self::find`], but never repeats a refused request. The token is still dropped.
+    pub async fn find_once<T: DeserializeOwned>(&self, path: &str) -> Result<T, DiaryError> {
+        let access = self.access_token().await?;
+        let request = self.request(Method::GET, path);
+        read_json(self.send_as(&access, request).await?).await
+    }
+
     /// Sends a change exactly once and ignores the response body.
     pub async fn write<B: Serialize + ?Sized>(
         &self,
