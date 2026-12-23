@@ -25,7 +25,7 @@ Claude Code may first ask for permission to use a tool. That is not the confirma
 
 Declining, adding and undoing were tested this way. The declined addition returned `NOT_CONFIRMED`. The three sample entries and 369 kcal stayed unchanged, and Claude Code did not retry.
 
-For tool-use guidance, copy [the optional skill](../skills/yazio-butler/SKILL.md) to `~/.claude/skills/yazio-butler/SKILL.md`. It covers a weekly review, repeating a meal, adding a missed meal and dinner ideas.
+For tool-use guidance, copy [the optional skill](../skills/yazio-butler/SKILL.md) to `~/.claude/skills/yazio-butler/SKILL.md`. It covers weekly reviews with weight on request, training and steps, saved meals, recipes, eating out, repeated and missed meals, meal ideas, and recording weight, training or water.
 
 ## Connect a real account
 
@@ -53,7 +53,7 @@ claude mcp remove yazio
 claude mcp add yazio -- /absolute/path/to/yazio-butler serve --allow-writes
 ```
 
-All eight tools are now available, including `log_meal`, `track` and `undo`. For [water](tools.md#add-water), check both daily totals in the form. Each new addition or removal needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
+All eight tools are now available, including `log_meal`, `track` and `undo`. For [water](tools.md#add-water), check both daily totals in the form. Each new addition, removal or restored water total needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
 
 ## Switch modes
 
@@ -67,6 +67,20 @@ The mode is part of the registered command, so switching always means removing `
 | `serve --allow-writes` | YAZIO | All eight |
 
 `--allow-writes` cannot be combined with `--demo` or `--read-only`. Without any of these options, `serve` is live and read-only. Switching keeps the [local journal](../SECURITY.md) of live writes, so you can still undo them once writes are enabled again. Before replacing the binary with a newer one, [stop all servers and copy the journal](../SECURITY.md#update-the-journal).
+
+## Use it from your phone
+
+[Remote Control](https://code.claude.com/docs/en/remote-control) lets you continue a session on your computer from the Claude app or claude.ai/code. Start it in the directory of the registration, and in live mode from the shell with the credentials.
+
+```sh
+claude --remote-control
+```
+
+This opens a normal interactive session. Butler still runs locally over stdio, and nothing about its registration changes. Your computer has to stay on and the `claude` process has to keep running. You need a claude.ai login on a plan that includes Remote Control, not an API key. The linked page lists the requirements.
+
+**Butler's forms are untested there.** The page does not mention MCP forms, so it is undocumented whether one appears on the phone. Reading needs no form. For a change, stay near the computer until you know that the form shows up. If it is not answered within 120 seconds, Butler returns `NOT_CONFIRMED` and nothing is written. Saying yes in the chat does not replace the form.
+
+Try it with the demo first and decline or ignore the first form. The [live checklist](live.md#clients) has the open checks.
 
 ## Run unattended
 
@@ -90,6 +104,7 @@ If writes are enabled, an unattended `log_meal`, `track` or `undo` still changes
 | `log_meal`, `track` and `undo` are missing | The server is read-only. See [Switch modes](#switch-modes). |
 | `FORM_REQUIRED` | The client does not support forms. Update Claude Code and use an interactive session. |
 | `NOT_CONFIRMED` | The form was declined, expired or could not be answered. Nothing was changed. |
+| A new entry has no row in the YAZIO app | The app may show an [old list of the day](tools.md#receipts). Do not log it again. |
 | `DIARY_ERROR` with `authentication failed` | Check the credentials in the environment, then start a new session. |
 | Goals or `remaining` are null | YAZIO returned no goal. Butler does not estimate one. |
 
