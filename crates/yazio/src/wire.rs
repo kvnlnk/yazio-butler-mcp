@@ -111,6 +111,28 @@ impl DailySummary {
     }
 }
 
+/// A missing total cannot safely be treated as zero. Never round a value we may overwrite.
+#[derive(Deserialize)]
+pub struct Water(Map<String, Value>);
+
+impl Water {
+    pub fn total(self) -> Result<u32, DiaryError> {
+        let ml = self
+            .0
+            .get("water_intake")
+            .and_then(Value::as_f64)
+            .ok_or(DiaryError::InvalidResponse)?;
+        check(ml.fract() == 0.0)?;
+        whole_number(ml)
+    }
+}
+
+#[derive(Serialize)]
+pub struct NewWater {
+    pub date: String,
+    pub water_intake: u32,
+}
+
 /// One date's totals in a range. Unlike elsewhere, the nutrient names have no prefix.
 #[derive(Deserialize)]
 pub struct DailyNutrients {

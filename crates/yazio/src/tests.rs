@@ -2962,3 +2962,62 @@ async fn timeouts_are_unavailable_and_not_retried() {
         .await;
     assert_eq!(yazio.add(&[entry(1)]).await, Err(DiaryError::Unavailable));
 }
+
+#[tokio::test]
+async fn water_uses_whole_daily_totals_and_an_unwrapped_post_array_even_for_undo() {
+    let (server, yazio) = signed_in().await;
+    Mock::given(method("GET"))
+        .and(path("/v15/user/water-intake"))
+        .and(query_param("date", "2026-12-17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"water_intake":750.0})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(yazio.water(date()).await, Ok(750));
+    for (ml, status) in [(1000, 204), (750, 200), (0, 403)] {
+        Mock::given(method("POST"))
+            .and(path("/v15/user/water-intake"))
+            .and(body_json(
+                json!([{"date":"2026-12-17 23:59:59","water_intake":ml}]),
+            ))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = yazio.set_water(date().at(23, 59, 59, 0), ml).await;
+        assert_eq!(
+            result,
+            if status == 403 {
+                Err(DiaryError::RejectedStatus(403))
+            } else {
+                Ok(())
+            }
+        );
+    }
+    assert_eq!(
+        yazio.set_water(date().at(1, 2, 3, 4), 5).await,
+        Err(DiaryError::Rejected)
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn water_never_defaults_or_rounds_an_invalid_total() {
+    for body in [
+        json!({}),
+        json!([750]),
+        json!({"water_intake":null}),
+        json!({"water_intake":"0"}),
+        json!({"water_intake":-1}),
+        json!({"water_intake":1.5}),
+        json!({"water_intake":4294967296u64}),
+    ] {
+        let (server, yazio) = signed_in().await;
+        mock_get(&server, "/user/water-intake", body.clone()).await;
+        assert_eq!(
+            yazio.water(date()).await,
+            Err(DiaryError::InvalidResponse),
+            "{body}"
+        );
+    }
+}

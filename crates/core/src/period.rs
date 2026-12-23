@@ -310,6 +310,12 @@ mod tests {
         async fn measurements(&self, _: Kind, _: Date) -> Result<Measurements, DiaryError> {
             unreachable!()
         }
+        async fn water(&self, _: Date) -> Result<u32, DiaryError> {
+            unreachable!()
+        }
+        async fn set_water(&self, _: jiff::civil::DateTime, _: u32) -> Result<(), DiaryError> {
+            unreachable!()
+        }
         async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
             unreachable!()
         }

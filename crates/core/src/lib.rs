@@ -185,6 +185,10 @@ pub trait Diary: Send + Sync {
     ) -> Result<SavedFoods, DiaryError>;
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError>;
     async fn remove(&self, ids: &[Uuid]) -> Result<(), DiaryError>;
+    /// The exact daily water total. Missing values are errors.
+    async fn water(&self, date: Date) -> Result<u32, DiaryError>;
+    /// Replaces the daily total in whole millilitres.
+    async fn set_water(&self, at: DateTime, total_ml: u32) -> Result<(), DiaryError>;
     /// One date's weights or trainings for writes and undo. Fails if they cannot be listed. Use
     /// [`Measurements::verify`] before concluding that an own measurement is absent.
     async fn measurements(&self, kind: Kind, date: Date) -> Result<Measurements, DiaryError>;
@@ -201,6 +205,7 @@ pub mod quick;
 pub mod recent;
 pub mod saved;
 pub mod track;
+pub mod water;
 
 #[cfg(test)]
 mod tests {

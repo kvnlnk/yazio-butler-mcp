@@ -1281,19 +1281,23 @@ async fn a_measurement_of_today_gets_the_local_time() {
             let now = jiff::Timestamp::now().to_zoned_datetime(zone.clone());
             now.strftime("%Y-%m-%d %H:%M:%S").to_string()
         };
-        let earliest = now();
-        let args = json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}});
-        let prompt = c.call("track", args).await;
-        let latest = now();
-        let message = prompt["params"]["message"].as_str().unwrap();
-        let shown = message.lines().nth(1).unwrap();
-        assert!(
-            earliest.as_str() <= shown && shown <= latest.as_str(),
-            "{message}"
-        );
-        let result = accept(&mut c, prompt).await;
-        let status = &result["result"]["structuredContent"]["status"];
-        assert_eq!(status, "applied", "{result}");
+        for args in [
+            json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}}),
+            json!({"request_id":uuid::Uuid::new_v4(),"water":{"add_ml":1}}),
+        ] {
+            let earliest = now();
+            let prompt = c.call("track", args).await;
+            let latest = now();
+            let message = prompt["params"]["message"].as_str().unwrap();
+            let shown = message.lines().nth(1).unwrap();
+            assert!(
+                earliest.as_str() <= shown && shown <= latest.as_str(),
+                "{message}"
+            );
+            let result = accept(&mut c, prompt).await;
+            let status = &result["result"]["structuredContent"]["status"];
+            assert_eq!(status, "applied", "{result}");
+        }
     }
 }
 
@@ -1303,6 +1307,7 @@ async fn measurements_need_an_accepted_form() {
     let today = demo_today(&mut c).await;
     let before = measured(&mut c, today).await;
     for mut args in [
+        json!({"water":{"add_ml":250}}),
         json!({"weight":{"kg":80}}),
         json!({"training":{"name":"Rowing","minutes":30,"kcal":200}}),
     ] {
@@ -1330,12 +1335,16 @@ async fn measurements_need_an_accepted_form() {
     }
     assert_eq!(measured(&mut c, today).await, before);
 
-    let args = json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}});
-    let mut c = Client::start(false, false).await;
-    let reply = result_of(&mut c, "track", args.clone()).await;
-    assert_eq!(reply["code"], "FORM_REQUIRED", "{reply}");
-    let mut c = Client::start(true, true).await;
-    assert!(is_failure(&c.call("track", args).await));
+    for args in [
+        json!({"request_id":uuid::Uuid::new_v4(),"weight":{"kg":80}}),
+        json!({"request_id":uuid::Uuid::new_v4(),"water":{"add_ml":1}}),
+    ] {
+        let mut c = Client::start(false, false).await;
+        let reply = result_of(&mut c, "track", args.clone()).await;
+        assert_eq!(reply["code"], "FORM_REQUIRED", "{reply}");
+        let mut c = Client::start(true, true).await;
+        assert!(is_failure(&c.call("track", args).await));
+    }
 }
 
 #[tokio::test]
@@ -1349,6 +1358,8 @@ async fn measurement_limits_and_shapes_are_strict() {
     };
     let training = |name: &str, minutes: f64, kcal: f64| json!({"training":{"name":name,"minutes":minutes,"kcal":kcal}});
     for value in [
+        json!({"water":{"add_ml":1}}),
+        json!({"water":{"add_ml":5000}}),
         json!({"weight":{"kg":20}}),
         json!({"weight":{"kg":500}}),
         json!({"date":null,"weight":{"kg":80}}),
@@ -1363,6 +1374,11 @@ async fn measurement_limits_and_shapes_are_strict() {
         c.read().await;
     }
     for value in [
+        json!({"water":{"add_ml":0}}),
+        json!({"water":{"add_ml":5001}}),
+        json!({"date":today.tomorrow().unwrap(),"water":{"add_ml":250}}),
+        json!({"weight":{"kg":70},"water":{"add_ml":250}}),
+        json!({"training":{"name":"Run","minutes":5,"kcal":10},"water":{"add_ml":250}}),
         json!({"weight":{"kg":19.99}}),
         json!({"weight":{"kg":500.01}}),
         json!({"weight":{"kg":-80}}),
@@ -1398,6 +1414,11 @@ async fn measurement_limits_and_shapes_are_strict() {
         json!({"training":{"minutes":30,"kcal":200}}),
         json!({"training":{"name":"Rowing","minutes":30,"kcal":200,"steps":1}}),
         json!({"water":{"ml":250}}),
+        json!({"water":{"add_ml":-1}}),
+        json!({"water":{"add_ml":0.5}}),
+        json!({"water":{"add_ml":250,"after_ml":750}}),
+        json!({"water":null}),
+        json!({"water":[250]}),
         json!({"steps":1000}),
         json!({"date":"29.02.2020","weight":{"kg":80}}),
         json!({"date":"2020-02-29T04:05","weight":{"kg":80}}),
@@ -1412,7 +1433,7 @@ async fn measurement_limits_and_shapes_are_strict() {
 }
 
 #[tokio::test]
-async fn track_schema_offers_weight_and_training() {
+async fn track_schema_offers_weight_training_and_water() {
     let mut c = Client::start(true, false).await;
     c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
         .await;
@@ -1427,16 +1448,23 @@ async fn track_schema_offers_weight_and_training() {
     let fields = input["properties"].as_object().unwrap();
     let mut fields: Vec<_> = fields.keys().map(String::as_str).collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["date", "request_id", "training", "weight"]);
+    assert_eq!(
+        fields,
+        ["date", "request_id", "training", "water", "weight"]
+    );
     assert_eq!(
         input["oneOf"],
-        json!([{"required":["weight"]},{"required":["training"]}])
+        json!([{"required":["weight"]},{"required":["training"]},{"required":["water"]}])
     );
     assert_eq!(input["properties"]["weight"]["$ref"], "#/$defs/WeightInput");
     assert_eq!(
         input["properties"]["training"]["$ref"],
         "#/$defs/TrainingInput"
     );
+    assert_eq!(input["properties"]["water"]["$ref"], "#/$defs/WaterInput");
+    let water = &input["$defs"]["WaterInput"];
+    assert_eq!(water["required"], json!(["add_ml"]));
+    assert_eq!(water["properties"]["add_ml"]["type"], "integer");
     let weight = &input["$defs"]["WeightInput"];
     let training = &input["$defs"]["TrainingInput"];
     assert_eq!(weight["required"], json!(["kg"]), "{input}");
@@ -1444,6 +1472,7 @@ async fn track_schema_offers_weight_and_training() {
     assert_eq!(training["required"], required, "{input}");
     for (schema, field, min, max) in [
         (weight, "kg", 20.0, 500.0),
+        (water, "add_ml", 1.0, 5000.0),
         (training, "minutes", 1.0, 1440.0),
         (training, "kcal", 0.0, 10000.0),
     ] {
@@ -1457,6 +1486,73 @@ async fn track_schema_offers_weight_and_training() {
         (&name["minLength"], &name["maxLength"]),
         (&json!(1), &json!(80))
     );
+}
+
+#[tokio::test]
+async fn water_tracks_a_daily_total_and_undo_restores_the_previewed_value() {
+    let mut c = Client::start(true, false).await;
+    let date = demo_today(&mut c).await.yesterday().unwrap();
+    let day = json!({"date":date});
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":date,"water":{"add_ml":250}});
+    let form = c.call("track", args.clone()).await;
+    assert_eq!(
+        form["params"]["message"],
+        format!("Add water (offline demo)?\n{date} 23:59:59\n• 0 ml → 250 ml (+250 ml)"),
+        "{form}"
+    );
+    let result = accept(&mut c, form).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "applied",
+        "{result}"
+    );
+    assert_eq!(
+        result_of(&mut c, "track", args.clone()).await["status"],
+        "applied"
+    );
+    assert_eq!(result_of(&mut c, "day", day.clone()).await["water_ml"], 250);
+    let undated = json!({"request_id":id,"water":{"add_ml":250}});
+    assert_eq!(
+        result_of(&mut c, "track", undated).await["status"],
+        "applied"
+    );
+    for conflict in [
+        json!({"request_id":id,"water":{"add_ml":251}}),
+        json!({"request_id":id,"date":date.yesterday().unwrap(),"water":{"add_ml":250}}),
+        json!({"request_id":id,"weight":{"kg":80}}),
+        json!({"request_id":id,"training":{"name":"Run","minutes":5,"kcal":10}}),
+    ] {
+        assert_eq!(
+            result_of(&mut c, "track", conflict).await["code"],
+            "JOURNAL_ERROR"
+        );
+    }
+    let mut meal = c.meal().await;
+    meal["request_id"] = json!(id);
+    assert_eq!(
+        result_of(&mut c, "log_meal", meal).await["code"],
+        "JOURNAL_ERROR"
+    );
+    let undo = json!({"request_id":id});
+    let form = c.call("undo", undo.clone()).await;
+    c.send(json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"decline"}}))
+        .await;
+    assert!(is_failure(&c.read().await));
+    assert_eq!(result_of(&mut c, "day", day.clone()).await["water_ml"], 250);
+    let form = c.call("undo", undo.clone()).await;
+    assert_eq!(
+        form["params"]["message"],
+        format!("Restore water total (offline demo)?\n{date} 23:59:59\n• 250 ml → 0 ml (-250 ml)"),
+        "{form}"
+    );
+    let result = accept(&mut c, form).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["status"], "undone",
+        "{result}"
+    );
+    assert_eq!(result_of(&mut c, "day", day).await["water_ml"], 0);
+    assert_eq!(result_of(&mut c, "track", args).await["status"], "undone");
+    assert_eq!(result_of(&mut c, "undo", undo).await["status"], "undone");
 }
 
 // --- Journal upgrade ---

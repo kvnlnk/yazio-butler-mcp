@@ -1,9 +1,10 @@
 //! Crash-safe record of diary writes, so that no confirmed request is ever sent twice.
 //!
-//! Every write is reserved in SQLite *before* the diary is contacted. Whoever wins the reservation
-//! is the only one to ever call [`Diary::add`] or [`Diary::record`] for that request. All later
+//! Every write is reserved in SQLite before sending. Only the winner of the reservation calls
+//! [`Diary::add`], [`Diary::record`] or [`Diary::set_water`] for that request. All later
 //! calls only read the diary to find out what happened. No database lock or transaction is held
-//! across an `.await`.
+//! across an `.await`. Water uses a separate file lock for its final read, write and verification.
+mod water;
 use std::{
     collections::{BTreeSet, HashSet},
     fs::OpenOptions,
@@ -11,6 +12,7 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
+use water::WaterRecord;
 
 use butler_core::{
     Diary, DiaryError, Entry, Item, Meal, quick,
@@ -58,6 +60,10 @@ pub enum JournalError {
     UnknownRequest,
     #[error("an entry was changed after it was written; nothing was removed")]
     EntryChanged,
+    #[error("the water total changed; nothing was written")]
+    WaterChanged,
+    #[error("another water change is in progress; nothing was written")]
+    WaterBusy,
     #[error(transparent)]
     Diary(#[from] DiaryError),
 }
@@ -127,8 +133,8 @@ const COPY_VERSION_1: &str = "
     DROP TABLE entries_v1;";
 /// Added in version 3. A request has either entries or one measurement.
 /// `at`: local date and time as sent.
-/// `kind` water is reserved. Nothing writes or reads it yet. It has no ID in the diary, so its row
-/// would hold the day's total before and after instead.
+/// Water has no diary ID. Its row stores the previous and proposed totals in whole ml.
+/// For water only, see [`water`] for the additional pending state of `seen`.
 const MEASUREMENTS: &str = "
     CREATE TABLE measurements (
         request_id TEXT PRIMARY KEY REFERENCES requests(id),
@@ -168,6 +174,7 @@ enum Undo {
 pub enum Operation {
     Meal(Vec<Entry>),
     Measurement(Measurement),
+    Water(WaterRecord),
 }
 
 impl Operation {
@@ -175,7 +182,7 @@ impl Operation {
     fn len(&self) -> usize {
         match self {
             Self::Meal(entries) => entries.len(),
-            Self::Measurement(_) => 1,
+            Self::Measurement(_) | Self::Water(_) => 1,
         }
     }
 
@@ -184,6 +191,7 @@ impl Operation {
         match self {
             Self::Meal(_) => diary.remove(ids).await,
             Self::Measurement(own) => diary.erase(own.value.kind(), own.id).await,
+            Self::Water(_) => Err(DiaryError::Rejected),
         }
     }
 }
@@ -199,7 +207,10 @@ struct Record {
 
 impl Record {
     fn all_seen(&self) -> bool {
-        self.seen.len() == self.operation.len()
+        match &self.operation {
+            Operation::Water(water) => water.observed(),
+            _ => self.seen.len() == self.operation.len(),
+        }
     }
 
     fn receipt(&self) -> Receipt {
@@ -218,8 +229,28 @@ impl Record {
     }
 }
 
+fn refused(result: Result<(), DiaryError>) -> bool {
+    matches!(
+        result,
+        Err(DiaryError::Authentication
+            | DiaryError::NotFound
+            | DiaryError::RecipeNotFound
+            | DiaryError::Rejected
+            | DiaryError::RejectedStatus(_))
+    )
+}
+
+fn private_file(path: &Path) -> Result<std::fs::File, JournalError> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map_err(|_| JournalError::Storage)
+}
+
 pub struct Journal {
     db: Mutex<Connection>,
+    water_lock: water::Lock,
 }
 
 impl Journal {
@@ -227,12 +258,10 @@ impl Journal {
     /// fails, the file keeps its previous version.
     pub fn open(path: &Path) -> Result<Self, JournalError> {
         // SQLite gives its temporary rollback file the same permissions as the database.
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(path).map_err(|_| JournalError::Storage)?;
-        Self::init(Connection::open(path)?)
+        private_file(path)?;
+        let mut journal = Self::init(Connection::open(path)?)?;
+        journal.water_lock.path = Some(path.with_added_extension("water-lock"));
+        Ok(journal)
     }
 
     pub fn memory() -> Result<Self, JournalError> {
@@ -265,7 +294,10 @@ impl Journal {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            water_lock: water::Lock::default(),
+        })
     }
 
     /// Writes the entries at most once per `request_id`, across restarts and processes.
@@ -318,14 +350,7 @@ impl Journal {
     /// Records a definite refusal. A 2xx reply may still describe a partial batch, so it proves
     /// nothing until the IDs and values are read back.
     fn settle(&self, request_id: Uuid, result: Result<(), DiaryError>) -> Result<(), JournalError> {
-        if matches!(
-            result,
-            Err(DiaryError::Authentication
-                | DiaryError::NotFound
-                | DiaryError::RecipeNotFound
-                | DiaryError::Rejected
-                | DiaryError::RejectedStatus(_))
-        ) {
+        if refused(result) {
             self.record_outcome(request_id, true, &HashSet::new())?;
         }
         Ok(())
@@ -339,6 +364,9 @@ impl Journal {
         let record = self.load(request_id)?;
         if record.all_seen() || record.undo != Undo::No {
             return Ok(record.receipt());
+        }
+        if let Operation::Water(water) = &record.operation {
+            return self.reconcile_water(diary, &record, water).await;
         }
         match read(diary, &record.operation).await {
             Ok(found) => Ok(self
@@ -362,7 +390,7 @@ impl Journal {
     pub fn undo_entries(&self, request_id: Uuid) -> Result<Vec<Entry>, JournalError> {
         match self.operation(request_id)? {
             Operation::Meal(entries) => Ok(entries),
-            Operation::Measurement(_) => Err(JournalError::Conflict),
+            Operation::Measurement(_) | Operation::Water(_) => Err(JournalError::Conflict),
         }
     }
 
@@ -575,10 +603,7 @@ fn find(tx: &Transaction, request_id: Uuid) -> Result<Option<Record>, JournalErr
         _ => return Err(JournalError::Storage),
     };
     let (operation, seen) = match find_measurement(tx, &id)? {
-        Some((measurement, seen)) => {
-            let seen = seen.then_some(measurement.id).into_iter().collect();
-            (Operation::Measurement(measurement), seen)
-        }
+        Some((operation, seen)) => (operation, seen.into_iter().collect()),
         None => {
             let (entries, seen) = find_entries(tx, &id)?;
             (Operation::Meal(entries), seen)
@@ -597,9 +622,9 @@ fn find(tx: &Transaction, request_id: Uuid) -> Result<Option<Record>, JournalErr
 fn find_measurement(
     tx: &Transaction,
     request_id: &str,
-) -> Result<Option<(Measurement, bool)>, JournalError> {
+) -> Result<Option<(Operation, Option<Uuid>)>, JournalError> {
     let mut query = tx.prepare(
-        "SELECT kind, id, at, seen, kg, name, minutes, kcal
+        "SELECT kind, id, at, seen, kg, name, minutes, kcal, before_ml, after_ml
          FROM measurements WHERE request_id = ?1",
     )?;
     let mut rows = query.query([request_id])?;
@@ -607,6 +632,7 @@ fn find_measurement(
         return Ok(None);
     };
     let value = match row.get::<_, String>(0)?.as_str() {
+        "water" => return Ok(Some((Operation::Water(WaterRecord::load(row)?), None))),
         "weight" => Value::Weight { kg: row.get(4)? },
         "training" => Value::Training {
             name: row.get(5)?,
@@ -620,7 +646,8 @@ fn find_measurement(
         at: parse(row.get(2)?)?,
         value,
     };
-    Ok(Some((measurement, row.get(3)?)))
+    let seen = row.get::<_, bool>(3)?.then_some(measurement.id);
+    Ok(Some((Operation::Measurement(measurement), seen)))
 }
 
 /// The request's entries, and the IDs of those that the diary has listed.
@@ -756,6 +783,7 @@ async fn read(diary: &dyn Diary, own: &Operation) -> Result<Vec<Uuid>, JournalEr
     match own {
         Operation::Meal(entries) => read_entries(diary, entries).await,
         Operation::Measurement(measurement) => read_measurement(diary, measurement).await,
+        Operation::Water(_) => Err(JournalError::Conflict),
     }
 }
 

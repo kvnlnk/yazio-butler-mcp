@@ -135,8 +135,12 @@ impl Measurements {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TrackError {
-    #[error("give exactly one of weight and training")]
+    #[error("give exactly one of weight, training and water")]
     Kind,
+    #[error("add 1 to 5000 whole millilitres of water")]
+    Water,
+    #[error("the daily water total would overflow")]
+    Overflow,
     #[error("the date must not be in the future")]
     Future,
     #[error("weight must be 20 to 500 kg")]
