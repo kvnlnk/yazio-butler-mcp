@@ -44,11 +44,13 @@ The rules above apply to every step. For relative dates such as yesterday, call 
 3. The unit of minutes is an assumption. If a duration looks implausible, say that it is unverified.
 4. If activity is null or steps is absent, say that it is not available, not that it is zero. Never add activity calories to training calories, because they may overlap.
 
-**Record a weight or training**
+**Record weight, training or water**
 
-1. Only when the user explicitly asks to record a measurement, call track with a fresh request_id and one weight in kg or one training with name, minutes and kcal. Ask for missing values first. Never invent or estimate training calories. Use 0 only when the user explicitly gives 0.
-2. Use today or an earlier date. The form shows local time for today and noon for earlier dates. The user must confirm after reviewing existing entries for that date. Never supply confirmation yourself.
-3. Keep the arguments and request_id for retries and use the same ID for undo. Stop on a declined or unavailable form. Never log steps or water.
+1. Only when the user explicitly asks to record one of these, call track with a fresh request_id and one weight in kg, one training with name, minutes and kcal, or water.add_ml. Ask for missing values first. Never invent or estimate training calories. Use 0 only when the user explicitly gives 0.
+2. Use today or an earlier date. The form shows local time for today and noon for earlier dates, or 23:59:59 for water. The user must confirm after reviewing existing entries for that date, or the old and new daily total for water. Never supply confirmation yourself.
+3. Keep the arguments and request_id for retries and use the same ID for undo. Stop on a declined or unavailable form. Steps cannot be logged.
+4. For water, add_ml is the amount drunk in whole ml from 1 to 5000, never the daily total. Ask for the amount if it is missing.
+5. If the water total changed, nothing was written. Tell the user and start again only if they want it. For unconfirmed or undo_unconfirmed, never repeat the change with a new ID. Ask the user to check the app.
 
 **Repeat a meal**
 

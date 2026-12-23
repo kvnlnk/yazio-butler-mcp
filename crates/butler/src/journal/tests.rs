@@ -21,6 +21,7 @@ mod measurements;
 mod quick;
 mod recipes;
 mod upgrade;
+mod water;
 
 /// How the next writes behave: how many items take effect, then which result is returned.
 #[derive(Clone, Copy)]
@@ -37,6 +38,9 @@ const OK: Script = Script {
 struct Fake {
     stored: Mutex<Vec<Entry>>,
     measured: Mutex<Vec<Measurement>>,
+    water: Mutex<u32>,
+    water_reads: Mutex<usize>,
+    water_posts: Mutex<Vec<(jiff::civil::DateTime, u32)>>,
     adds: Mutex<usize>,
     removed: Mutex<Vec<Vec<Uuid>>>,
     on_add: Mutex<Script>,
@@ -57,6 +61,9 @@ impl Fake {
         Self {
             stored: Mutex::default(),
             measured: Mutex::default(),
+            water: Mutex::default(),
+            water_reads: Mutex::default(),
+            water_posts: Mutex::default(),
             adds: Mutex::default(),
             removed: Mutex::default(),
             on_add: Mutex::new(OK),
@@ -182,6 +189,22 @@ impl Diary for Fake {
             unreadable: other_ids.into_iter().map(Some).collect(),
             ..Measurements::default()
         })
+    }
+    async fn water(&self, _: Date) -> Result<u32, DiaryError> {
+        *self.water_reads.lock().unwrap() += 1;
+        if let Some(error) = *self.read_error.lock().unwrap() {
+            return Err(error);
+        }
+        Ok(*self.water.lock().unwrap())
+    }
+    async fn set_water(&self, at: jiff::civil::DateTime, total_ml: u32) -> Result<(), DiaryError> {
+        self.water_posts.lock().unwrap().push((at, total_ml));
+        let script = *self.on_add.lock().unwrap();
+        if script.effective > 0 {
+            *self.water.lock().unwrap() = total_ml;
+        }
+        self.wait().await;
+        script.result
     }
     async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError> {
         *self.adds.lock().unwrap() += 1;

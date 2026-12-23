@@ -34,6 +34,7 @@ const BASE_URL: &str = "https://yzapi.yazio.com";
 const CONSUMED_ITEMS: &str = "/user/consumed-items";
 const LATEST_ITEMS: &str = "/user/consumed-items/latest";
 const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
+const WATER: &str = "/user/water-intake";
 const WEIGHT: &str = "/user/bodyvalues/weight";
 const BODY_VALUES: &str = "/user/bodyvalues";
 const EXERCISES: &str = "/user/exercises";
@@ -119,6 +120,21 @@ impl Diary for Yazio {
         let summary: wire::DailySummary =
             self.http.get("/user/widgets/daily-summary", &query).await?;
         summary.into_day(date)
+    }
+
+    /// The water endpoints and timestamp format have only been tested with mock data.
+    async fn water(&self, date: Date) -> Result<u32, DiaryError> {
+        let water: wire::Water = self.http.get(WATER, &[("date", date_query(date)?)]).await?;
+        water.total()
+    }
+
+    async fn set_water(&self, at: jiff::civil::DateTime, total_ml: u32) -> Result<(), DiaryError> {
+        ensure(is_valid_date(at.date()) && at.subsec_nanosecond() == 0)?;
+        let body = [wire::NewWater {
+            date: at.strftime(wire::DATE_TIME).to_string(),
+            water_intake: total_ml,
+        }];
+        self.http.write(Method::POST, WATER, &body).await
     }
 
     /// Uses an endpoint known only from the public yazio-mcp client, never verified live.

@@ -53,7 +53,7 @@ claude mcp remove yazio
 claude mcp add yazio -- /absolute/path/to/yazio-butler serve --allow-writes
 ```
 
-`log_meal`, `track` and `undo` are now available. Each new addition or removal needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
+All eight tools are now available, including `log_meal`, `track` and `undo`. For [water](tools.md#add-water), check both daily totals in the form. Each new addition or removal needs your answer to its own form within 120 seconds. Never set up a hook or another tool that answers these forms for you.
 
 ## Switch modes
 

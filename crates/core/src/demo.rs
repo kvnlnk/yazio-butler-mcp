@@ -1,6 +1,6 @@
 //! Offline diary with synthetic data. Deterministic, and nothing is persisted.
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -113,6 +113,7 @@ pub struct Demo {
     foods: Vec<Food>,
     entries: Mutex<Vec<Entry>>,
     measurements: Mutex<Vec<Measurement>>,
+    water: Mutex<BTreeMap<Date, u32>>,
 }
 
 impl Demo {
@@ -158,6 +159,7 @@ impl Demo {
             foods: catalogue(),
             entries: Mutex::new(entries),
             measurements: Mutex::new(measurements),
+            water: Mutex::default(),
         }
     }
 
@@ -256,7 +258,12 @@ impl Diary for Demo {
             date,
             consumed,
             goal: Some(nutrition([2000.0, 125.0, 240.0, 60.0])),
-            water_ml: None,
+            water_ml: self
+                .water
+                .lock()
+                .map_err(|_| DiaryError::Unavailable)?
+                .get(&date)
+                .copied(),
         })
     }
 
@@ -477,6 +484,24 @@ impl Diary for Demo {
             rows: stored.iter().filter(listed).cloned().collect(),
             ..Measurements::default()
         })
+    }
+
+    async fn water(&self, date: Date) -> Result<u32, DiaryError> {
+        Ok(self
+            .water
+            .lock()
+            .map_err(|_| DiaryError::Unavailable)?
+            .get(&date)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    async fn set_water(&self, at: jiff::civil::DateTime, total_ml: u32) -> Result<(), DiaryError> {
+        self.water
+            .lock()
+            .map_err(|_| DiaryError::Unavailable)?
+            .insert(at.date(), total_ml);
+        Ok(())
     }
 
     async fn record(&self, measurement: &Measurement) -> Result<(), DiaryError> {

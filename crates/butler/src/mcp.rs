@@ -8,7 +8,7 @@ use butler_core::{
     preview::{self, Details, Portion, PreviewError},
     recent::RecentFoods,
     saved::{SavedFoods, SavedKind},
-    track,
+    track, water,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rmcp::{
@@ -92,7 +92,7 @@ struct LogMeal {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("oneOf" = [{"required":["weight"]}, {"required":["training"]}]))]
+#[schemars(extend("oneOf" = [{"required":["weight"]}, {"required":["training"]}, {"required":["water"]}]))]
 struct Track {
     /// Fresh UUID per intent. Reuse unchanged on retries.
     request_id: Uuid,
@@ -106,6 +106,9 @@ struct Track {
     #[serde(default, deserialize_with = "track::given")]
     #[schemars(with = "track::TrainingInput")]
     training: Option<track::TrainingInput>,
+    #[serde(default, deserialize_with = "track::given")]
+    #[schemars(with = "water::WaterInput")]
+    water: Option<water::WaterInput>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -312,7 +315,7 @@ impl Butler {
         report(self.log(q, &ctx).await)
     }
 
-    /// Record one weight or training after confirmation. Ask for missing training kcal. Never estimate them.
+    /// Record one weight, training or water addition after confirmation. Ask for missing training kcal. Never estimate them.
     #[tool(annotations(read_only_hint=false,destructive_hint=false),output_schema=schema_for_output::<Receipt>())]
     async fn track(
         &self,
@@ -322,7 +325,7 @@ impl Butler {
         report(self.record(q, &ctx).await)
     }
 
-    /// Remove unchanged entries from log_meal or track after a new confirmation.
+    /// Undo unchanged entries or restore a water total after a new confirmation.
     #[tool(annotations(read_only_hint=false,destructive_hint=true),output_schema=schema_for_output::<Receipt>())]
     async fn undo(
         &self,
@@ -390,6 +393,28 @@ impl Butler {
     async fn record(&self, q: Track, ctx: &RequestContext<RoleServer>) -> Result<Receipt, Failure> {
         let journal = self.journal.as_ref().ok_or(Failure::ReadOnly)?;
         let diary = self.diary.as_ref();
+        let now = Timestamp::now()
+            .to_zoned_datetime(self.zone.clone())
+            .datetime();
+        if let Some(input) = q.water {
+            if q.weight.is_some() || q.training.is_some() {
+                return Err(track::TrackError::Kind.into());
+            }
+            input.validate()?;
+            match journal.operation(q.request_id) {
+                Ok(Operation::Water(own)) if own.change.matches(q.date, input.add_ml) => {
+                    return Ok(journal.reconcile(diary, q.request_id).await?);
+                }
+                Ok(_) => return Err(JournalError::Conflict.into()),
+                Err(JournalError::UnknownRequest) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let at = water::time(now, q.date)?;
+            let before_ml = diary.water(at.date()).await?;
+            let change = water::Change::add(at, before_ml, input.add_ml)?;
+            self.confirm(ctx, "Add water", change.describe()).await?;
+            return Ok(journal.submit_water(diary, q.request_id, change).await?);
+        }
         let value = track::value(q.weight, q.training)?;
         // Replays keep the original timestamp, even if the date was omitted and today has changed.
         match journal.operation(q.request_id) {
@@ -402,9 +427,6 @@ impl Butler {
             Err(JournalError::UnknownRequest) => {}
             Err(error) => return Err(error.into()),
         }
-        let now = Timestamp::now()
-            .to_zoned_datetime(self.zone.clone())
-            .datetime();
         let at = track::time(now, q.date)?;
         let kind = value.kind();
         let measurement = track::Measurement {
@@ -433,6 +455,20 @@ impl Butler {
                 }
                 self.confirm(ctx, "Remove these items", preview::describe(&resolved)?)
                     .await?;
+            }
+            Operation::Water(own) => {
+                let receipt = journal.reconcile(diary, id).await?;
+                if receipt.status != Status::Applied {
+                    return Ok(receipt);
+                }
+                let now = Timestamp::now()
+                    .to_zoned_datetime(self.zone.clone())
+                    .datetime();
+                let restore = own.change.restore(now)?;
+                Journal::check_water(diary, restore).await?;
+                self.confirm(ctx, "Restore water total", restore.describe())
+                    .await?;
+                return Ok(journal.undo_water(diary, id, restore).await?);
             }
             Operation::Measurement(own) => {
                 let action = format!("Remove this {}", own.value.kind().name());
@@ -568,6 +604,12 @@ mod tests {
             unreachable!()
         }
         async fn measurements(&self, _: Kind, _: Date) -> Result<Measurements, DiaryError> {
+            unreachable!()
+        }
+        async fn water(&self, _: Date) -> Result<u32, DiaryError> {
+            unreachable!()
+        }
+        async fn set_water(&self, _: jiff::civil::DateTime, _: u32) -> Result<(), DiaryError> {
             unreachable!()
         }
         async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
@@ -723,6 +765,8 @@ mod tests {
         /// Stored recipes and quick entries at another time than midnight.
         retimed: Mutex<Vec<Uuid>>,
         stored: Mutex<Vec<Entry>>,
+        water: Mutex<u32>,
+        water_posts: Mutex<Vec<(jiff::civil::DateTime, u32)>>,
         read_error: Mutex<Option<DiaryError>>,
         reads: Mutex<Vec<Date>>,
         adds: Mutex<Vec<Vec<Entry>>>,
@@ -809,6 +853,18 @@ mod tests {
                 },
                 ..Default::default()
             })
+        }
+        async fn water(&self, date: Date) -> Result<u32, DiaryError> {
+            self.reads.lock().unwrap().push(date);
+            if let Some(error) = *self.read_error.lock().unwrap() {
+                return Err(error);
+            }
+            Ok(*self.water.lock().unwrap())
+        }
+        async fn set_water(&self, at: jiff::civil::DateTime, ml: u32) -> Result<(), DiaryError> {
+            self.water_posts.lock().unwrap().push((at, ml));
+            *self.water.lock().unwrap() = ml;
+            Ok(())
         }
         async fn record(&self, _: &Measurement) -> Result<(), DiaryError> {
             unreachable!()
@@ -1147,5 +1203,87 @@ mod tests {
             assert_eq!(form["method"], "elicitation/create", "{form}");
             assert_eq!(diary.reads.lock().unwrap().len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn water_requires_fresh_readable_totals_before_and_after_each_form() {
+        let diary = Arc::new(Recorder::default());
+        let mut client = Client::connect(diary.clone()).await;
+        let id = Uuid::new_v4();
+        let args = json!({"request_id":id,"date":"2026-01-14","water":{"add_ml":250}});
+        let undo = json!({"request_id":id});
+        let at = january(14).at(23, 59, 59, 0);
+        let set = |ml| *diary.water.lock().unwrap() = ml;
+        let fail = |error| *diary.read_error.lock().unwrap() = error;
+        let changed = |reply: &Value| {
+            let error = &reply["result"]["structuredContent"];
+            assert_eq!(error["code"], "JOURNAL_ERROR", "{reply}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("water total changed")
+            );
+        };
+        set(u32::MAX);
+        let reply = client.call("track", &args).await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"],
+            "INVALID_MEASUREMENT"
+        );
+        fail(Some(DiaryError::InvalidResponse));
+        let reply = client.call("track", &args).await;
+        assert_eq!(reply["result"]["structuredContent"]["code"], "DIARY_ERROR");
+        fail(None);
+        set(750);
+        let form = client.call("track", &args).await;
+        assert_eq!(
+            form["params"]["message"],
+            "Add water (YAZIO)?\n2026-01-14 23:59:59\n• 750 ml → 1000 ml (+250 ml)"
+        );
+        set(800);
+        changed(&client.accept(&form).await);
+        let form = client.call("track", &args).await;
+        fail(Some(DiaryError::Unavailable));
+        assert_eq!(client.accept(&form).await["result"]["isError"], true);
+        assert!(diary.water_posts.lock().unwrap().is_empty());
+        fail(None);
+        let form = client.call("track", &args).await;
+        assert_eq!(
+            client.accept(&form).await["result"]["structuredContent"]["status"],
+            "applied"
+        );
+        assert_eq!(*diary.water_posts.lock().unwrap(), [(at, 1050)]);
+
+        set(1100);
+        changed(&client.call("undo", &undo).await);
+        set(1050);
+        let form = client.call("undo", &undo).await;
+        assert_eq!(
+            form["params"]["message"],
+            "Restore water total (YAZIO)?\n2026-01-14 23:59:59\n• 1050 ml → 800 ml (-250 ml)"
+        );
+        set(950);
+        changed(&client.accept(&form).await);
+        set(1050);
+        let form = client.call("undo", &undo).await;
+        fail(Some(DiaryError::Unavailable));
+        assert_eq!(client.accept(&form).await["result"]["isError"], true);
+        assert_eq!(*diary.water_posts.lock().unwrap(), [(at, 1050)]);
+        fail(None);
+        let form = client.call("undo", &undo).await;
+        assert_eq!(
+            client.accept(&form).await["result"]["structuredContent"]["status"],
+            "undone"
+        );
+        assert_eq!(*diary.water_posts.lock().unwrap(), [(at, 1050), (at, 800)]);
+        assert!(
+            diary
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|date| *date == january(14))
+        );
     }
 }

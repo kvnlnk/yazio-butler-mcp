@@ -65,6 +65,9 @@ Butler has tested `track` only with synthetic data. The formats below are assump
 - [ ] Confirm one weight via `POST /user/bodyvalues` and one custom training via `POST /user/exercises`. Check kilograms, name, minutes and kcal, including fractional values and explicit zero kcal. Compare `day` and `period` with the app.
 - [ ] Verify that each ID and local `YYYY-MM-DD HH:MM:SS` time survives read-back unchanged, including noon for a past date. Replay after midnight and check that no second row appears.
 - [ ] Edit the time or a value in the app. Verify that undo refuses removal. On unchanged entries, check that `DELETE /user/bodyvalues` and `DELETE /user/exercises/trainings` accept an array with just the original ID and preserve other entries on the same date.
+- [ ] Compare `GET /user/water-intake?date=…`, `day.water_ml` and the app. Check the response on a day without any water and whether `water_intake` always contains whole millilitres.
+- [ ] Confirm an addition today and on an earlier date via `POST /user/water-intake`. Check that a list containing one local timestamp and the new daily total sets the expected value in the app.
+- [ ] Confirm a separate undo on the earlier date. Verify which total wins when both writes use `23:59:59`, including a restoration to zero. Compare the app and both reads again.
 
 The following checks cover meals and the journal.
 

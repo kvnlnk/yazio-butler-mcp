@@ -10,8 +10,8 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `saved_foods` | Required `kind`, either `meals`, `recipes` or `favorites`. Optional `name` | Up to 15 saved meals, own recipes or favorites. See [Saved foods](#saved-foods). |
 | `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items`, each a product, a recipe or a quick entry | Receipt after one confirmation. Use the same ID and exact arguments for a status check. See [Example meal](#example-meal). |
-| `track` | Unique `request_id` UUID, optional `date` and exactly one of `weight` or `training` | Receipt after one confirmation. See [Record a measurement](#record-a-measurement). |
-| `undo` | The original `request_id` from `log_meal` or `track` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
+| `track` | Unique `request_id` UUID, optional `date` and exactly one of `weight`, `training` or `water` | Receipt after one confirmation. See [Record a measurement](#record-a-measurement). |
+| `undo` | The original `request_id` from `log_meal` or `track` | A fresh confirmation to remove unchanged entries or [restore a water total](#add-water). |
 
 ## Day entries
 
@@ -199,13 +199,29 @@ For a training on a specific date, give its name, duration in minutes and energy
 }
 ```
 
-Weight must be 20–500 kg. A training needs 1–1440 minutes and 0–10000 kcal. Ask the user for missing calories. Never estimate them or use zero by default. Names follow the [quick entry rules](#quick-entries), including the 80-character limit. The cleaned name in the form is stored and sent unchanged. Butler adds only custom trainings. Steps and water cannot be written.
+Weight must be 20–500 kg. A training needs 1–1440 minutes and 0–10000 kcal. Ask the user for missing calories. Never estimate them or use zero by default. Names follow the [quick entry rules](#quick-entries), including the 80-character limit. The cleaned name in the form is stored and sent unchanged. Butler adds only custom trainings. Steps cannot be written.
 
-The date defaults to today in `BUTLER_TIMEZONE`. The form shows the local time when preparing today's measurement, or `12:00:00` for an earlier day. Future dates are refused. The form also lists all existing weights or all regular and custom trainings on that date. If the list or any of its rows cannot be read, Butler returns `DIARY_ERROR` before asking for confirmation and writes nothing.
+The date defaults to today in `BUTLER_TIMEZONE`. For weight and training the form shows the local time when preparing today's measurement, or `12:00:00` for an earlier day. Future dates are refused. The form also lists all existing weights or all regular and custom trainings on that date. If the list or any of its rows cannot be read, Butler returns `DIARY_ERROR` before asking for confirmation and writes nothing.
 
 Use a fresh ID for each new request across meals and measurements. Retry with the same arguments and ID to check the receipt. Butler keeps the original timestamp even across midnight and never resends an uncertain addition. To see the latest weight of each date, use `period` with `include_weight`. To see trainings, use `day` with `include_exercises`.
 
-Undo has its own form and checks the original ID, type, timestamp and values before removal. An unreadable or edited measurement cannot be removed. Other measurements on the same day stay in place. Measurement writes and undo have only been [tested with synthetic data](live.md#writing).
+For weight and training, undo has its own form and checks the original ID, type, timestamp and values before removal. An unreadable or edited measurement cannot be removed. Other measurements on the same day stay in place. Measurement writes and undo have only been [tested with synthetic data](live.md#writing).
+
+### Add water
+
+Give the amount drunk in whole millilitres from 1 to 5000. For example, to add 250 ml today, use a fresh request ID and send the following.
+
+```json
+{"request_id":"a0787edf-1821-443b-a7c3-85f9060824fa","water":{"add_ml":250}}
+```
+
+Butler reads the daily total. If it is 750 ml, the form shows `750 ml → 1000 ml (+250 ml)` and the local timestamp. YAZIO receives the new total of 1000 ml. Both addition and undo use the current time in `BUTLER_TIMEZONE` for today or `23:59:59` for an earlier date. Future dates, missing or invalid totals and overflow prevent the write. In the demo, each date starts at zero and `day.water_ml` stays null until the first write.
+
+After confirmation Butler reads the total again. A changed total stops the write with `JOURNAL_ERROR`. Undo checks for the exact written total both before its own form and after confirmation, then submits the previous total once. Use `day` to check the current total.
+
+YAZIO provides no water entry IDs. For water, `applied` means Butler observed the proposed total and `undone` means it observed the restored total. Neither observation proves who changed it. Butler prevents overlapping water writes using the same journal. The app or a delayed write can still change the total between the final check and the write, or reach the same value independently. Avoid simultaneous edits and check the app before confirming a restoration.
+
+Replaying a request never posts water again. If a timeout left the result uncertain, the same request can check for the proposed total until another water write for that date starts. An interrupted reservation can remain `unconfirmed`. A failed or interrupted restore can remain `undo_unconfirmed` even if the app later shows the previous total. Check the app before any further change. Water writes and undo have only been [tested with synthetic data](live.md#writing).
 
 ## Errors
 
