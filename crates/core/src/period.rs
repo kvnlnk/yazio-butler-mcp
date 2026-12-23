@@ -234,7 +234,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        Day, Entry, Meal, Product,
+        Day, Entries, Entry, Meal, Product, Recipe,
         exercise::Exercises,
         intake::Intakes,
         recent::RecentFoods,
@@ -278,7 +278,10 @@ mod tests {
         async fn product(&self, _: Uuid) -> Result<Product, DiaryError> {
             unreachable!()
         }
-        async fn entries(&self, _: Date) -> Result<Vec<Entry>, DiaryError> {
+        async fn recipe(&self, _: Uuid) -> Result<Recipe, DiaryError> {
+            unreachable!()
+        }
+        async fn entries(&self, _: Date) -> Result<Entries, DiaryError> {
             unreachable!()
         }
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {

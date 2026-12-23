@@ -5,7 +5,7 @@ use std::{
 
 use async_trait::async_trait;
 use butler_core::{
-    Day, DayTotals, Meal, Product, Weighing,
+    Day, DayTotals, Entries, Meal, Product, Recipe, Weighing,
     exercise::Exercises,
     intake::Intakes,
     recent::RecentFoods,
@@ -15,6 +15,9 @@ use jiff::civil::Date;
 use tempfile::TempDir;
 
 use super::*;
+
+mod recipes;
+mod upgrade;
 
 /// How the next writes behave: how many items take effect, then which result is returned.
 #[derive(Clone, Copy)]
@@ -37,6 +40,12 @@ struct Fake {
     read_error: Mutex<Option<DiaryError>>,
     /// While set, writes take effect but do not return.
     hold: AtomicBool,
+    /// Listed by ID only, whether stored or not.
+    unreadable: Mutex<Vec<Uuid>>,
+    /// Stored recipes that are not at the time they were written with.
+    retimed: Mutex<Vec<Uuid>>,
+    /// While set, the lists of recipes and quick entries are missing.
+    incomplete: AtomicBool,
 }
 
 impl Fake {
@@ -49,6 +58,9 @@ impl Fake {
             on_remove: Mutex::new(OK),
             read_error: Mutex::default(),
             hold: AtomicBool::new(false),
+            unreadable: Mutex::default(),
+            retimed: Mutex::default(),
+            incomplete: AtomicBool::new(false),
         }
     }
 
@@ -97,15 +109,26 @@ impl Diary for Fake {
     async fn product(&self, _: Uuid) -> Result<Product, DiaryError> {
         unreachable!()
     }
-    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+    async fn recipe(&self, _: Uuid) -> Result<Recipe, DiaryError> {
+        unreachable!()
+    }
+    async fn entries(&self, date: Date) -> Result<Entries, DiaryError> {
         if let Some(error) = *self.read_error.lock().unwrap() {
             return Err(error);
         }
-        Ok(self
-            .stored()
-            .into_iter()
-            .filter(|e| e.date == date)
-            .collect())
+        let other_ids = self.unreadable.lock().unwrap().clone();
+        let complete = !self.incomplete.load(SeqCst);
+        let hidden = |e: &Entry| other_ids.contains(&e.id) || (!complete && !is_product(e));
+        Ok(Entries {
+            rows: self
+                .stored()
+                .into_iter()
+                .filter(|e| e.date == date && !hidden(e))
+                .collect(),
+            other_ids,
+            retimed_ids: self.retimed.lock().unwrap().clone(),
+            complete,
+        })
     }
     async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
         unreachable!()
@@ -145,10 +168,25 @@ impl Diary for Fake {
 fn entry(product: u128, amount: f64, day: i8) -> Entry {
     Entry {
         id: Uuid::new_v4(),
-        product_id: Uuid::from_u128(product),
-        amount,
+        item: Item::Product {
+            product_id: Uuid::from_u128(product),
+            amount,
+        },
         meal: Meal::Lunch,
         date: Date::new(2026, 1, day).unwrap(),
+    }
+}
+
+fn is_product(entry: &Entry) -> bool {
+    matches!(entry.item, Item::Product { .. })
+}
+
+/// Changes how much was eaten, as an edit in the app would.
+fn set_amount(entry: &mut Entry, new: f64) {
+    match &mut entry.item {
+        Item::Product { amount, .. } => *amount = new,
+        Item::Recipe { portions, .. } => *portions = new,
+        Item::Quick { kcal, .. } => *kcal = new,
     }
 }
 
@@ -377,13 +415,13 @@ async fn undo_needs_a_known_request() {
 async fn undo_leaves_everything_if_an_entry_changed() {
     let diary = Fake::new();
     let (journal, id, _) = applied(&diary).await;
-    diary.stored.lock().unwrap()[1].amount = 75.0;
+    set_amount(&mut diary.stored.lock().unwrap()[1], 75.0);
     assert_eq!(
         journal.undo(&diary, id).await,
         Err(JournalError::EntryChanged)
     );
     assert!(diary.removed().is_empty());
-    diary.stored.lock().unwrap()[1].amount = 50.0;
+    set_amount(&mut diary.stored.lock().unwrap()[1], 50.0);
     assert_eq!(
         journal.undo(&diary, id).await.unwrap().status,
         Status::Undone

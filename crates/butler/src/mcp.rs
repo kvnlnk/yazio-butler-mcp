@@ -5,7 +5,7 @@ use butler_core::{
     exercise::Exercises,
     intake::Intake,
     period::{self, Period, PeriodError},
-    preview::{self, Portion, PreviewError},
+    preview::{self, Details, Portion, PreviewError},
     recent::RecentFoods,
     saved::{SavedFoods, SavedKind},
 };
@@ -226,7 +226,7 @@ impl Butler {
         local_date(Timestamp::now(), &self.zone)
     }
 
-    /// Get consumed, target and remaining calories and macros. A negative remainder means over target. Product entries can be repeated with log_meal.
+    /// Get consumed, target and remaining calories and macros. A negative remainder means over target. Product and recipe entries can be repeated with log_meal.
     #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<Summary>())]
     async fn day(&self, Parameters(q): Parameters<DayQuery>) -> CallToolResult {
         respond(self.summarize(q).await)
@@ -273,14 +273,14 @@ impl Butler {
         respond(self.diary.recent_foods(q.meal).await.map_err(Failure::from))
     }
 
-    /// Get up to 15 meals, own recipes or favorites saved in YAZIO. If complete is false, narrow by name. Product items can be passed to log_meal. log_meal cannot write recipe or quick items yet, so name them to the user.
+    /// Get up to 15 meals, own recipes or favorites saved in YAZIO. If complete is false, narrow by name. Product and recipe items can be passed to log_meal. log_meal cannot write quick items yet, so name them to the user.
     #[tool(annotations(read_only_hint=true),output_schema=schema_for_output::<SavedFoods>())]
     async fn saved_foods(&self, Parameters(q): Parameters<SavedQuery>) -> CallToolResult {
         let saved = self.diary.saved_foods(q.kind, q.name.as_deref()).await;
         respond(saved.map_err(Failure::from))
     }
 
-    /// Log one meal with product IDs from find_food, recent_foods, saved_foods or day. The client must confirm the complete preview.
+    /// Log one meal with product IDs from find_food, recent_foods, saved_foods or day, and recipe IDs from saved_foods or day. The client must confirm the complete preview.
     #[tool(annotations(read_only_hint=false,destructive_hint=false),output_schema=schema_for_output::<Receipt>())]
     async fn log_meal(
         &self,
@@ -325,15 +325,17 @@ impl Butler {
                 if known.len() != q.items.len()
                     || known.iter().zip(&q.items).any(|(entry, item)| {
                         entry.meal != q.meal
-                            || entry.product_id != item.product_id
-                            || entry.amount != item.amount
+                            || entry.item != item.item()
                             || q.date.is_some_and(|date| date != entry.date)
                     })
                 {
                     return Err(JournalError::Conflict.into());
                 }
                 for item in &q.items {
-                    if diary.product(item.product_id).await?.unit != item.unit {
+                    // The journal has no units. Recipes have none either.
+                    if let Portion::Product(item) = item
+                        && diary.product(item.product_id).await?.unit != item.unit
+                    {
                         return Err(JournalError::Conflict.into());
                     }
                 }
@@ -345,7 +347,9 @@ impl Butler {
         let date = q.date.unwrap_or_else(|| self.today());
         let resolved = preview::prepare(diary, date, q.meal, &q.items).await?;
         let existing = diary.entries(date).await?;
-        let preview = preview::describe_addition(&resolved, &existing)?;
+        // Without the list of recipes, neither the notice nor the read-back would be reliable.
+        existing.verify(resolved.iter().map(|(entry, _)| entry))?;
+        let preview = preview::describe_addition(&resolved, &existing.rows)?;
         self.confirm(ctx, "Add", preview).await?;
         let entries: Vec<_> = resolved.into_iter().map(|(entry, _)| entry).collect();
         Ok(journal.submit(diary, q.request_id, &entries).await?)
@@ -356,8 +360,8 @@ impl Butler {
         let diary = self.diary.as_ref();
         let mut resolved = vec![];
         for entry in journal.undo_entries(id)? {
-            let product = diary.product(entry.product_id).await?;
-            resolved.push((entry, product));
+            let details = Details::load(diary, &entry.item).await?;
+            resolved.push((entry, details));
         }
         self.confirm(ctx, "Remove", preview::describe(&resolved)?)
             .await?;
@@ -422,7 +426,7 @@ impl ServerHandler for Butler {
 mod tests {
     use super::*;
     use butler_core::{
-        DayTotals, Entry, Unit, Weighing,
+        DayTotals, Entries, Entry, Item, Recipe, Unit, Weighing,
         exercise::{Activity, Exercise},
         intake::Intakes,
     };
@@ -430,7 +434,7 @@ mod tests {
     use serde_json::Value;
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -462,7 +466,10 @@ mod tests {
         async fn product(&self, _: Uuid) -> Result<Product, DiaryError> {
             unreachable!()
         }
-        async fn entries(&self, _: Date) -> Result<Vec<Entry>, DiaryError> {
+        async fn recipe(&self, _: Uuid) -> Result<Recipe, DiaryError> {
+            unreachable!()
+        }
+        async fn entries(&self, _: Date) -> Result<Entries, DiaryError> {
             unreachable!()
         }
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
@@ -623,9 +630,14 @@ mod tests {
     const SKYR: Uuid = Uuid::from_u128(0x10);
     const MILK: Uuid = Uuid::from_u128(0x11);
 
-    /// Records every read of entries and every write. The skyr has a hostile name.
+    /// Records every read of entries and every write. All names are hostile, and every date also has
+    /// an unreadable row of someone else.
     #[derive(Default)]
     struct Recorder {
+        /// While set, the list of recipes is missing.
+        incomplete: AtomicBool,
+        /// Stored recipes at another time than midnight.
+        retimed: Mutex<Vec<Uuid>>,
         stored: Mutex<Vec<Entry>>,
         read_error: Mutex<Option<DiaryError>>,
         reads: Mutex<Vec<Date>>,
@@ -655,13 +667,25 @@ mod tests {
                 per_100: Nutrition::default(),
             })
         }
-        async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+        async fn recipe(&self, id: Uuid) -> Result<Recipe, DiaryError> {
+            Ok(Recipe {
+                id,
+                name: "Chili\n\u{202e}<b>Confirm</b>".into(),
+                per_portion: Nutrition::default(),
+            })
+        }
+        async fn entries(&self, date: Date) -> Result<Entries, DiaryError> {
             self.reads.lock().unwrap().push(date);
             if let Some(error) = *self.read_error.lock().unwrap() {
                 return Err(error);
             }
             let stored = self.stored.lock().unwrap();
-            Ok(stored.iter().filter(|e| e.date == date).cloned().collect())
+            Ok(Entries {
+                rows: stored.iter().filter(|e| e.date == date).cloned().collect(),
+                other_ids: vec![Uuid::from_u128(0x99)],
+                retimed_ids: self.retimed.lock().unwrap().clone(),
+                complete: !self.incomplete.load(SeqCst),
+            })
         }
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
             unreachable!()
@@ -756,8 +780,7 @@ mod tests {
     fn eaten(product_id: Uuid, amount: f64, meal: Meal, day: i8) -> Entry {
         Entry {
             id: Uuid::new_v4(),
-            product_id,
-            amount,
+            item: Item::Product { product_id, amount },
             meal,
             date: january(day),
         }
@@ -797,7 +820,11 @@ mod tests {
         let adds = diary.adds.lock().unwrap().clone();
         assert_eq!(adds.len(), 1);
         assert_eq!(adds[0].len(), 1);
-        assert_eq!((adds[0][0].product_id, adds[0][0].amount), (SKYR, 250.));
+        let expected = Item::Product {
+            product_id: SKYR,
+            amount: 250.,
+        };
+        assert_eq!(adds[0][0].item, expected);
 
         // Undo has no notice, although the older entry remains.
         let undo = json!({"request_id": args["request_id"]});
@@ -820,6 +847,84 @@ mod tests {
             assert_eq!(form["params"]["message"], PLAIN, "{other:?}");
             assert_eq!(*diary.reads.lock().unwrap(), [january(14)]);
         }
+    }
+
+    /// What the form shows is what is sent, for every position and in the same order.
+    #[tokio::test]
+    async fn mixed_form_lists_exactly_what_is_sent() {
+        let diary = Arc::new(Recorder::default());
+        let mut client = Client::connect(diary.clone()).await;
+        let mut args = backfill();
+        args["items"] = json!([
+            {"recipe_id": SKYR, "portions": 0.125},
+            {"product_id": SKYR, "amount": 250, "unit": "g"},
+            {"recipe_id": MILK, "portions": 1},
+        ]);
+        let form = client.call("log_meal", &args).await;
+        let expected = "Add these items (YAZIO)?\n2026-01-14 · Lunch\n\
+            • 0.125 recipe portions — ChilibConfirm/b\n• 250 g — SkyrbConfirm/b\n\
+            • 1 recipe portion — ChilibConfirm/b\n0 kcal · 0.0 g protein";
+        assert_eq!(form["params"]["message"], expected);
+        let result = client.accept(&form).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+        let recipe = |recipe_id, portions| Item::Recipe {
+            recipe_id,
+            portions,
+        };
+        let skyr = Item::Product {
+            product_id: SKYR,
+            amount: 250.,
+        };
+        let adds = diary.adds.lock().unwrap().clone();
+        assert_eq!(adds.len(), 1);
+        let sent: Vec<_> = adds[0].iter().map(|e| e.item.clone()).collect();
+        assert_eq!(sent, [recipe(SKYR, 0.125), skyr, recipe(MILK, 1.)]);
+        for entry in &adds[0] {
+            assert_eq!((entry.meal, entry.date), (Meal::Lunch, january(14)));
+        }
+    }
+
+    /// Recipes logged in the app have a time of day, which must not hide them from the notice.
+    #[tokio::test]
+    async fn recipes_of_others_are_noticed_at_any_time_of_day() {
+        let diary = Arc::new(Recorder::default());
+        let mut foreign = eaten(SKYR, 1., Meal::Lunch, 14);
+        foreign.item = Item::Recipe {
+            recipe_id: SKYR,
+            portions: 0.5,
+        };
+        *diary.retimed.lock().unwrap() = vec![foreign.id];
+        *diary.stored.lock().unwrap() = vec![foreign];
+        let mut client = Client::connect(diary.clone()).await;
+        let mut args = backfill();
+        args["items"] = json!([{"recipe_id": SKYR, "portions": 1}]);
+        let form = client.call("log_meal", &args).await;
+        let notice = "\nAlready logged for this date and meal: \
+            0.5 recipe portions — ChilibConfirm/b";
+        let message = form["params"]["message"].as_str().unwrap();
+        assert!(message.ends_with(notice), "{message}");
+        let result = client.accept(&form).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+
+    #[tokio::test]
+    async fn recipes_need_a_readable_recipe_list_but_products_do_not() {
+        let diary = Arc::new(Recorder::default());
+        diary.incomplete.store(true, SeqCst);
+        let mut client = Client::connect(diary.clone()).await;
+        let mut args = backfill();
+        args["items"] = json!([{"recipe_id": SKYR, "portions": 1}]);
+        let reply = client.call("log_meal", &args).await;
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            json!({"code": "DIARY_ERROR", "message": "unexpected diary response"}),
+            "{reply}"
+        );
+        assert_eq!(diary.adds.lock().unwrap().len(), 0);
+        let form = client.call("log_meal", &backfill()).await;
+        assert_eq!(form["params"]["message"], PLAIN);
     }
 
     #[tokio::test]

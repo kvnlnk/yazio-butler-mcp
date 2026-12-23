@@ -1,5 +1,7 @@
 //! YAZIO's JSON shapes and their validated conversion to diary types.
-use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit, Weighing, exercise};
+use butler_core::{
+    Day, DayTotals, DiaryError, Entries, Entry, Item, Meal, Nutrition, Unit, Weighing, exercise,
+};
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -243,6 +245,23 @@ impl Product {
     }
 }
 
+/// Unlike a product's, its nutrients belong to one portion.
+#[derive(Deserialize)]
+pub struct Recipe {
+    name: String,
+    nutrients: Nutrients,
+}
+
+impl Recipe {
+    pub fn into_recipe(self, id: Uuid) -> Result<butler_core::Recipe, DiaryError> {
+        Ok(butler_core::Recipe {
+            id,
+            name: non_blank(&self.name).ok_or(DiaryError::InvalidResponse)?,
+            per_portion: self.nutrients.totals()?,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct SearchHit {
     product_id: Uuid,
@@ -269,9 +288,15 @@ pub fn search_results(
     Ok(products)
 }
 
+/// Products must all be readable. Of the other lists, only own rows matter, and those are unknown
+/// here, so they are read row by row.
 #[derive(Deserialize)]
 pub struct ConsumedItems {
     products: Vec<ConsumedProduct>,
+    #[serde(default)]
+    recipe_portions: Value,
+    #[serde(default)]
+    simple_products: Value,
 }
 
 #[derive(Deserialize)]
@@ -283,43 +308,119 @@ struct ConsumedProduct {
     amount: f64,
 }
 
+#[derive(Deserialize)]
+struct ConsumedRecipe {
+    id: Uuid,
+    recipe_id: Uuid,
+    date: String,
+    daytime: Meal,
+    portion_count: f64,
+}
+
 impl ConsumedItems {
-    pub fn into_entries(self, date: Date) -> Result<Vec<Entry>, DiaryError> {
-        self.products
+    pub fn into_entries(self, date: Date) -> Result<Entries, DiaryError> {
+        let mut rows = self
+            .products
             .into_iter()
             .map(|item| item.into_entry(date))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut other_ids = Vec::new();
+        let mut retimed_ids = Vec::new();
+        let mut complete = true;
+        let mut read = |list: Value, parse: fn(&Value, Date) -> Option<Entry>| {
+            let Value::Array(items) = list else {
+                complete = false;
+                return;
+            };
+            for item in items {
+                match parse(&item, date) {
+                    Some(entry) => {
+                        if item["date"] != written_at(date) {
+                            retimed_ids.push(entry.id);
+                        }
+                        rows.push(entry);
+                    }
+                    // Without a UUID the row cannot be one of ours.
+                    None => other_ids.extend(Uuid::deserialize(&item["id"]).ok()),
+                }
+            }
+        };
+        read(self.recipe_portions, |item, date| {
+            let recipe = ConsumedRecipe::deserialize(item).ok()?;
+            recipe.into_entry(date).ok()
+        });
+        // Quick entries are not writable yet, so there is nothing to compare them with.
+        read(self.simple_products, |_, _| None);
+        Ok(Entries {
+            rows,
+            other_ids,
+            retimed_ids,
+            complete,
+        })
     }
 }
 
 impl ConsumedProduct {
     fn into_entry(self, date: Date) -> Result<Entry, DiaryError> {
-        let consumed_at =
-            DateTime::strptime(DATE_TIME, &self.date).map_err(|_| DiaryError::InvalidResponse)?;
-        check(consumed_at.date() == date && (0.0..=MAX_AMOUNT).contains(&self.amount))?;
+        check(is_on(&self.date, date) && (0.0..=MAX_AMOUNT).contains(&self.amount))?;
         Ok(Entry {
             id: self.id,
-            product_id: self.product_id,
-            amount: self.amount,
+            item: Item::Product {
+                product_id: self.product_id,
+                amount: self.amount,
+            },
             meal: self.daytime,
             date,
         })
     }
 }
 
+impl ConsumedRecipe {
+    fn into_entry(self, date: Date) -> Result<Entry, DiaryError> {
+        check(is_on(&self.date, date) && (0.0..=MAX_AMOUNT).contains(&self.portion_count))?;
+        Ok(Entry {
+            id: self.id,
+            item: Item::Recipe {
+                recipe_id: self.recipe_id,
+                portions: self.portion_count,
+            },
+            meal: self.daytime,
+            date,
+        })
+    }
+}
+
+/// Local wall-clock time of every new entry. [`Entry`] has no time of day, so it is midnight.
+fn written_at(date: Date) -> String {
+    format!("{date} 00:00:00")
+}
+
+fn is_on(date_time: &str, date: Date) -> bool {
+    DateTime::strptime(DATE_TIME, date_time).is_ok_and(|at| at.date() == date)
+}
+
 /// Body for adding entries. YAZIO expects all three lists, even when empty.
 #[derive(Serialize)]
 pub struct NewItems {
     products: Vec<NewProduct>,
-    recipe_portions: [(); 0],
+    recipe_portions: Vec<NewRecipePortion>,
+    /// Always empty, because quick entries are not writable yet.
     simple_products: [(); 0],
+}
+
+#[derive(Serialize)]
+struct NewRecipePortion {
+    id: Uuid,
+    recipe_id: Uuid,
+    date: String,
+    daytime: Meal,
+    portion_count: f64,
 }
 
 #[derive(Serialize)]
 struct NewProduct {
     id: Uuid,
     product_id: Uuid,
-    /// Local wall-clock time. [`Entry`] has no time of day, so this is always midnight.
     date: String,
     daytime: Meal,
     amount: f64,
@@ -329,24 +430,39 @@ struct NewProduct {
 }
 
 impl NewItems {
-    pub fn new(entries: &[Entry]) -> Self {
-        let products = entries
-            .iter()
-            .map(|entry| NewProduct {
-                id: entry.id,
-                product_id: entry.product_id,
-                date: format!("{} 00:00:00", entry.date),
-                daytime: entry.meal,
-                amount: entry.amount,
-                serving: None,
-                serving_quantity: None,
-            })
-            .collect();
-        Self {
-            products,
-            recipe_portions: [],
+    /// Refuses the whole batch if any entry cannot be sent.
+    pub fn new(entries: &[Entry]) -> Result<Self, DiaryError> {
+        let mut new = Self {
+            products: Vec::new(),
+            recipe_portions: Vec::new(),
             simple_products: [],
+        };
+        for entry in entries {
+            let date = written_at(entry.date);
+            match entry.item {
+                Item::Product { product_id, amount } => new.products.push(NewProduct {
+                    id: entry.id,
+                    product_id,
+                    date,
+                    daytime: entry.meal,
+                    amount,
+                    serving: None,
+                    serving_quantity: None,
+                }),
+                Item::Recipe {
+                    recipe_id,
+                    portions,
+                } => new.recipe_portions.push(NewRecipePortion {
+                    id: entry.id,
+                    recipe_id,
+                    date,
+                    daytime: entry.meal,
+                    portion_count: portions,
+                }),
+                Item::Quick { .. } => return Err(DiaryError::Rejected),
+            }
         }
+        Ok(new)
     }
 }
 

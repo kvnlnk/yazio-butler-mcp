@@ -1,4 +1,5 @@
 //! Offline diary with synthetic data. Deterministic, and nothing is persisted.
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
 
@@ -8,9 +9,12 @@ use uuid::Uuid;
 
 use crate::exercise::{Activity, Exercise, Exercises};
 use crate::intake::{Intake, IntakeKind, Intakes, Nutrients};
-use crate::recent::{Logged, RecentFood, RecentFoods, rank};
+use crate::recent::{Logged, MAX_ENTRIES, RecentFood, RecentFoods, rank};
 use crate::saved::{NameFilter, SavedFoods, SavedKind, SavedMeal, SavedRecipe};
-use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit, Weighing};
+use crate::{
+    Day, DayTotals, Diary, DiaryError, Entries, Entry, Item, Meal, Nutrition, Product, Recipe,
+    Unit, Weighing,
+};
 
 const fn fixture_id(n: u128) -> Uuid {
     Uuid::from_u128(0x00000000_0000_4000_8000_000000000000 | n)
@@ -117,8 +121,7 @@ impl Demo {
             .filter_map(|(n, (days_ago, meal, product_id, amount))| {
                 Some(Entry {
                     id: fixture_id(n),
-                    product_id,
-                    amount,
+                    item: Item::Product { product_id, amount },
                     meal,
                     date: today.checked_sub(days_ago.days()).ok()?,
                 })
@@ -151,30 +154,65 @@ impl Demo {
     }
 
     fn saved(&self, saved: Saved) -> Result<Intake, DiaryError> {
-        Ok(match saved {
-            Saved::Product(id, amount) => Intake::of_product(self.find(id)?, amount),
-            Saved::Recipe(id, portions) => {
-                let (_, name, per_portion) = RECIPES
-                    .into_iter()
-                    .find(|(recipe, ..)| *recipe == id)
-                    .ok_or(DiaryError::NotFound)?;
-                Intake {
-                    name: Some(name.to_owned()),
-                    recipe_id: Some(id),
-                    portions: Some(portions),
-                    nutrients: Nutrients::from(nutrition(per_portion)).scaled(portions),
-                    ..Intake::new(IntakeKind::Recipe)
-                }
+        self.intake(&match saved {
+            Saved::Product(product_id, amount) => Item::Product { product_id, amount },
+            Saved::Recipe(recipe_id, portions) => Item::Recipe {
+                recipe_id,
+                portions,
+            },
+            Saved::Quick(name, kcal) => Item::Quick {
+                name: name.to_owned(),
+                kcal,
+                protein_g: None,
+                carbs_g: None,
+                fat_g: None,
+            },
+        })
+    }
+
+    fn intake(&self, item: &Item) -> Result<Intake, DiaryError> {
+        Ok(match item {
+            Item::Product { product_id, amount } => {
+                Intake::of_product(self.find(*product_id)?, *amount)
             }
-            Saved::Quick(name, kcal) => Intake {
-                name: Some(name.to_owned()),
+            Item::Recipe {
+                recipe_id,
+                portions,
+            } => Intake::of_recipe(&find_recipe(*recipe_id)?, *portions),
+            Item::Quick {
+                name,
+                kcal,
+                protein_g,
+                carbs_g,
+                fat_g,
+            } => Intake {
+                name: Some(name.clone()),
                 nutrients: Nutrients {
-                    kcal: Some(kcal),
-                    ..Nutrients::default()
+                    kcal: Some(*kcal),
+                    protein_g: *protein_g,
+                    carbs_g: *carbs_g,
+                    fat_g: *fat_g,
                 },
                 ..Intake::new(IntakeKind::Quick)
             },
         })
+    }
+
+    /// Whether [`Diary::add`] accepts the item. Quick entries are not writable yet.
+    fn check(&self, item: &Item) -> Result<(), DiaryError> {
+        let quantity = match item {
+            Item::Product { product_id, amount } => self.find(*product_id).map(|_| *amount)?,
+            Item::Recipe {
+                recipe_id,
+                portions,
+            } => find_recipe(*recipe_id).map(|_| *portions)?,
+            Item::Quick { .. } => return Err(DiaryError::Rejected),
+        };
+        if quantity.is_finite() && quantity > 0.0 {
+            Ok(())
+        } else {
+            Err(DiaryError::Rejected)
+        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Vec<Entry>>, DiaryError> {
@@ -187,12 +225,11 @@ impl Diary for Demo {
     async fn day(&self, date: Date) -> Result<Day, DiaryError> {
         let mut consumed = Nutrition::default();
         for entry in self.lock()?.iter().filter(|entry| entry.date == date) {
-            let per_100 = self.find(entry.product_id)?.per_100;
-            let factor = entry.amount / 100.0;
-            consumed.kcal += per_100.kcal * factor;
-            consumed.protein_g += per_100.protein_g * factor;
-            consumed.carbs_g += per_100.carbs_g * factor;
-            consumed.fat_g += per_100.fat_g * factor;
+            let eaten = self.intake(&entry.item)?.nutrients;
+            consumed.kcal += eaten.kcal.unwrap_or_default();
+            consumed.protein_g += eaten.protein_g.unwrap_or_default();
+            consumed.carbs_g += eaten.carbs_g.unwrap_or_default();
+            consumed.fat_g += eaten.fat_g.unwrap_or_default();
         }
         Ok(Day {
             date,
@@ -250,17 +287,32 @@ impl Diary for Demo {
         self.find(id).cloned()
     }
 
-    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+    async fn recipe(&self, id: Uuid) -> Result<Recipe, DiaryError> {
+        find_recipe(id)
+    }
+
+    async fn entries(&self, date: Date) -> Result<Entries, DiaryError> {
         let entries = self.lock()?;
-        Ok(entries.iter().filter(|e| e.date == date).cloned().collect())
+        Ok(Entries {
+            rows: entries.iter().filter(|e| e.date == date).cloned().collect(),
+            other_ids: Vec::new(),
+            retimed_ids: Vec::new(),
+            complete: true,
+        })
     }
 
     async fn intakes(&self, date: Date) -> Result<Intakes, DiaryError> {
         let entries = self
             .entries(date)
             .await?
+            .rows
             .iter()
-            .map(|entry| Ok(Intake::from_product(entry, self.find(entry.product_id)?)))
+            .map(|entry| {
+                Ok(Intake {
+                    meal: Some(entry.meal),
+                    ..self.intake(&entry.item)?
+                })
+            })
             .collect::<Result<_, DiaryError>>()?;
         Ok(Intakes {
             complete: true,
@@ -290,15 +342,20 @@ impl Diary for Demo {
 
     async fn recent_foods(&self, meal: Option<Meal>) -> Result<RecentFoods, DiaryError> {
         // New entries are appended, so on the same date the later one is newer.
-        let entries = self
-            .lock()?
-            .iter()
-            .rev()
-            .map(|entry| Logged {
-                product_id: entry.product_id,
-                amount: entry.amount,
-                meal: entry.meal,
-                at: entry.date.at(0, 0, 0, 0),
+        let mut latest: Vec<_> = self.lock()?.iter().rev().cloned().collect();
+        latest.sort_by_key(|entry| Reverse(entry.date));
+        // Recipes are left out only after counting towards the limit.
+        let entries = latest
+            .into_iter()
+            .take(MAX_ENTRIES)
+            .filter_map(|entry| match entry.item {
+                Item::Product { product_id, amount } => Some(Logged {
+                    product_id,
+                    amount,
+                    meal: entry.meal,
+                    at: entry.date.at(0, 0, 0, 0),
+                }),
+                Item::Recipe { .. } | Item::Quick { .. } => None,
             })
             .collect();
         let products = rank(entries, meal)
@@ -363,9 +420,8 @@ impl Diary for Demo {
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
         let mut stored = self.lock()?;
         for (i, entry) in entries.iter().enumerate() {
-            self.find(entry.product_id)?;
-            let duplicate = stored.iter().chain(&entries[..i]).any(|e| e.id == entry.id);
-            if duplicate || !entry.amount.is_finite() || entry.amount <= 0.0 {
+            self.check(&entry.item)?;
+            if stored.iter().chain(&entries[..i]).any(|e| e.id == entry.id) {
                 return Err(DiaryError::Rejected);
             }
         }
@@ -382,6 +438,18 @@ impl Diary for Demo {
         stored.retain(|e| !ids.contains(&e.id));
         Ok(())
     }
+}
+
+fn find_recipe(id: Uuid) -> Result<Recipe, DiaryError> {
+    let (id, name, per_portion) = RECIPES
+        .into_iter()
+        .find(|(recipe, ..)| *recipe == id)
+        .ok_or(DiaryError::RecipeNotFound)?;
+    Ok(Recipe {
+        id,
+        name: name.to_owned(),
+        per_portion: nutrition(per_portion),
+    })
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -440,10 +508,19 @@ mod tests {
     fn entry(id: u128, product_id: Uuid, amount: f64, date: Date) -> Entry {
         Entry {
             id: Uuid::from_u128(id),
-            product_id,
-            amount,
+            item: Item::Product { product_id, amount },
             meal: Meal::Snack,
             date,
+        }
+    }
+
+    fn recipe(id: u128, recipe_id: Uuid, portions: f64, date: Date) -> Entry {
+        Entry {
+            item: Item::Recipe {
+                recipe_id,
+                portions,
+            },
+            ..entry(id, SKYR, 1.0, date)
         }
     }
 
@@ -511,14 +588,14 @@ mod tests {
     #[tokio::test]
     async fn starts_with_one_breakfast_today() {
         let demo = Demo::new(today());
-        let entries = demo.entries(today()).await.unwrap();
+        let entries = demo.entries(today()).await.unwrap().rows;
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().all(|e| e.meal == Meal::Breakfast));
         let day = demo.day(today()).await.unwrap();
         assert_nutrition(day.consumed, [369.0, 14.65, 61.95, 6.8]);
 
         let tomorrow = today().tomorrow().unwrap();
-        assert!(demo.entries(tomorrow).await.unwrap().is_empty());
+        assert!(demo.entries(tomorrow).await.unwrap().rows.is_empty());
         let day = demo.day(tomorrow).await.unwrap();
         assert_eq!(day.date, tomorrow);
         assert_eq!(day.consumed, Nutrition::default());
@@ -575,6 +652,13 @@ mod tests {
         let tomorrow = today().tomorrow().unwrap();
         let new: Vec<_> = (1..=100).map(|n| entry(n, EGG, 60.0, tomorrow)).collect();
         demo.add(&new).await.unwrap();
+        // A recipe is never returned, but on an even later date it takes the place of an egg.
+        let last = recipe(101, CHILI, 1.0, tomorrow.tomorrow().unwrap());
+        demo.add(std::slice::from_ref(&last)).await.unwrap();
+        let recent = demo.recent_foods(None).await.unwrap();
+        assert_eq!(recent.products.len(), 1);
+        assert_eq!(recent.products[0].times_logged, 99);
+        demo.remove(&[last.id]).await.unwrap();
         let recent = demo.recent_foods(None).await.unwrap();
         assert_eq!(recent.products.len(), 1);
         assert_eq!(recent.products[0].times_logged, 100);
@@ -616,22 +700,68 @@ mod tests {
 
         let consumed = demo.day(today()).await.unwrap().consumed;
         assert_nutrition(consumed, [463.5, 31.15, 67.95, 7.1]);
-        assert_eq!(demo.entries(other).await.unwrap(), vec![past]);
+        assert_eq!(demo.entries(other).await.unwrap().rows, vec![past]);
         let consumed = demo.day(other).await.unwrap().consumed;
         assert_nutrition(consumed, [117.5, 8.5, 12.25, 3.75]);
 
         demo.remove(&[now.id]).await.unwrap();
         let consumed = demo.day(today()).await.unwrap().consumed;
         assert_nutrition(consumed, [369.0, 14.65, 61.95, 6.8]);
-        assert_eq!(demo.entries(other).await.unwrap().len(), 1);
+        assert_eq!(demo.entries(other).await.unwrap().rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recipes_count_per_portion() {
+        let demo = Demo::new(today());
+        let chili = demo.recipe(CHILI).await.unwrap();
+        assert_eq!((chili.id, chili.name.as_str()), (CHILI, "Bean chili"));
+        assert_nutrition(chili.per_portion, [420.0, 22.0, 52.0, 10.0]);
+        assert_eq!(demo.recipe(SKYR).await, Err(DiaryError::RecipeNotFound));
+
+        let tomorrow = today().tomorrow().unwrap();
+        let batch = [
+            recipe(1, CHILI, 1.5, tomorrow),
+            entry(2, MILK, 100.0, tomorrow),
+        ];
+        demo.add(&batch).await.unwrap();
+        assert_eq!(demo.entries(tomorrow).await.unwrap().rows, batch);
+        let consumed = demo.day(tomorrow).await.unwrap().consumed;
+        assert_nutrition(consumed, [677.0, 36.4, 82.9, 16.5]);
+        let intakes = demo.intakes(tomorrow).await.unwrap().entries;
+        assert_eq!(
+            intakes[0],
+            Intake {
+                meal: Some(Meal::Snack),
+                ..Intake::of_recipe(&chili, 1.5)
+            }
+        );
+        demo.remove(&[batch[0].id]).await.unwrap();
+        assert_eq!(demo.entries(tomorrow).await.unwrap().rows, batch[1..]);
     }
 
     #[tokio::test]
     async fn invalid_batches_change_nothing() {
         let demo = Demo::new(today());
-        let before = demo.entries(today()).await.unwrap();
+        let before = demo.entries(today()).await.unwrap().rows;
         let good = entry(1, SKYR, 150.0, today());
+        let quick = Entry {
+            item: Item::Quick {
+                name: "Cake".into(),
+                kcal: 250.0,
+                protein_g: None,
+                carbs_g: None,
+                fat_g: None,
+            },
+            ..entry(2, SKYR, 1.0, today())
+        };
         for (bad, error) in [
+            (quick, DiaryError::Rejected),
+            (recipe(2, SKYR, 1.0, today()), DiaryError::RecipeNotFound),
+            (recipe(2, CHILI, 0.0, today()), DiaryError::Rejected),
+            (
+                recipe(2, CHILI, f64::INFINITY, today()),
+                DiaryError::Rejected,
+            ),
             (entry(2, Uuid::nil(), 1.0, today()), DiaryError::NotFound),
             (entry(2, SKYR, 0.0, today()), DiaryError::Rejected),
             (entry(2, SKYR, f64::NAN, today()), DiaryError::Rejected),
@@ -639,10 +769,10 @@ mod tests {
             (before[0].clone(), DiaryError::Rejected),
         ] {
             assert_eq!(demo.add(&[good.clone(), bad]).await, Err(error));
-            assert_eq!(demo.entries(today()).await.unwrap(), before);
+            assert_eq!(demo.entries(today()).await.unwrap().rows, before);
         }
         let removed = demo.remove(&[before[0].id, Uuid::nil()]).await;
         assert_eq!(removed, Err(DiaryError::Rejected));
-        assert_eq!(demo.entries(today()).await.unwrap(), before);
+        assert_eq!(demo.entries(today()).await.unwrap().rows, before);
     }
 }

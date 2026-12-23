@@ -21,7 +21,7 @@ Start a new `claude` session and enter `/mcp`. Check that `yazio` is connected w
 
 To confirm a form, select `confirm`, press Space to set it and then choose **Accept**. The field is required, so Claude Code shows a validation message if you leave it unset. To refuse the change, decline the form.
 
-Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, meal, products and amounts, authorizes a change.
+Claude Code may first ask for permission to use a tool. That is not the confirmation. Only Butler's form, which lists the date, meal, products or recipes and their quantities, authorizes a change.
 
 Declining, adding and undoing were tested this way. The declined addition returned `NOT_CONFIRMED`. The three sample entries and 369 kcal stayed unchanged, and Claude Code did not retry.
 
@@ -66,7 +66,7 @@ The mode is part of the registered command, so switching always means removing `
 | `serve --read-only` | YAZIO | Five read tools |
 | `serve --allow-writes` | YAZIO | All seven |
 
-`--allow-writes` cannot be combined with `--demo` or `--read-only`. Without any of these options, `serve` is live and read-only. Switching keeps the [local journal](../SECURITY.md) of live writes, so you can still undo them once writes are enabled again.
+`--allow-writes` cannot be combined with `--demo` or `--read-only`. Without any of these options, `serve` is live and read-only. Switching keeps the [local journal](../SECURITY.md) of live writes, so you can still undo them once writes are enabled again. Before replacing the binary with a newer one, [stop all servers and copy the journal](../SECURITY.md#update-the-journal).
 
 ## Run unattended
 

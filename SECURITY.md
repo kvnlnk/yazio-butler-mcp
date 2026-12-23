@@ -8,6 +8,16 @@ Live mode sends queries and account credentials to YAZIO over HTTPS. OAuth token
 
 Live builds embed shared OAuth client values that are already public in [fliptheweb/yazio-mcp](https://github.com/fliptheweb/yazio-mcp). They identify the app, not your account, and can be extracted from the binary. The build script downloads them from a pinned revision and checks the file's SHA-256 hash. The running server never contacts GitHub. If you override them with `YAZIO_CLIENT_ID` and `YAZIO_CLIENT_SECRET`, keep your own secret private.
 
-The live write journal contains dates, amounts, product IDs, operation IDs and entry IDs. It is an unencrypted SQLite database in `$XDG_STATE_HOME/yazio-butler/` (default `~/.local/state/yazio-butler/`). Use a private, local filesystem. New files are created with Unix mode 0600. A hash of the normalized username separates accounts. Use one installation and one stable login per account.
+The live write journal contains dates, amounts, portions, product and recipe IDs, operation IDs and entry IDs. It is an unencrypted SQLite database in `$XDG_STATE_HOME/yazio-butler/` (default `~/.local/state/yazio-butler/`). Use a private, local filesystem. New files are created with Unix mode 0600. A hash of the normalized username separates accounts. Use one installation and one stable login per account.
 
 Keep the journal for as long as you need retry protection or undo. To erase local state, stop all server processes and remove that account's database and companion files. This loses the history needed for deduplication and undo. It does not delete remote entries. Remove credentials separately from the environment and client configuration.
+
+## Update the journal
+
+The first start with `--allow-writes` after an update may upgrade the journal to a new format. Version 2 added recipes.
+
+1. Stop every Butler server process, including those started by other MCP clients.
+2. Copy the account's `.sqlite3` file and any companion files with the same name to a private place.
+3. Start the new version. Earlier operations can still be checked and undone.
+
+The upgrade is a single transaction. If it fails, the file keeps its old format and Butler does not start with writes enabled. An older Butler refuses a newer journal, so going back requires the copy. The copy knows nothing about later writes. Those can then no longer be undone or recognized as repeated, so check them in the app.

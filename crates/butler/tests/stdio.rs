@@ -244,7 +244,11 @@ async fn saved_foods_list_every_demo_kind_read_only() {
     assert_eq!(tool["inputSchema"]["required"], json!(["kind"]));
     let description = tool["description"].as_str().unwrap();
     assert!(
-        description.contains("log_meal cannot write recipe or quick items yet"),
+        description.contains("Product and recipe items can be passed to log_meal."),
+        "{tool}"
+    );
+    assert!(
+        description.contains("log_meal cannot write quick items yet"),
         "{tool}"
     );
 
@@ -726,6 +730,318 @@ async fn retry_is_a_status_check_even_after_undo() {
         "undone"
     );
 }
+
+// --- Recipes ---
+
+const BREAD: &str = "00000000-0000-4000-8000-000000000007";
+const CHILI: &str = "00000000-0000-4000-8000-000000000201";
+
+/// Returns the day after the demo's today, on which nothing is logged.
+async fn tomorrow(c: &mut Client) -> Date {
+    let day = c.call("day", json!({})).await;
+    let today = &day["result"]["structuredContent"]["date"];
+    let today: Date = today.as_str().unwrap().parse().unwrap();
+    today.tomorrow().unwrap()
+}
+
+fn is_failure(reply: &Value) -> bool {
+    reply.get("error").is_some() || reply["result"]["isError"] == true
+}
+
+#[tokio::test]
+async fn mixed_meal_is_logged_once_noticed_and_undone() {
+    let mut c = Client::start(true, false).await;
+    let query = json!({"date":tomorrow(&mut c).await,"include_entries":true});
+    let before = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(before["entries"], json!([]));
+
+    let id = uuid::Uuid::new_v4();
+    let args = json!({"request_id":id,"date":query["date"],"meal":"lunch","items":[
+        {"product_id":BREAD,"amount":100,"unit":"g"},
+        {"recipe_id":CHILI,"portions":0.5},
+    ]});
+    let prompt = c.call("log_meal", args.clone()).await;
+    let date = query["date"].as_str().unwrap();
+    let preview = format!(
+        "{date} · Lunch\n• 100 g — Vollkornbrot\n• 0.5 recipe portions — Bean chili\n\
+         420 kcal · 18.0 g protein"
+    );
+    let expected = format!("Add these items (offline demo)?\n{preview}");
+    assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+    let result = accept(&mut c, prompt).await;
+    let receipt = &result["result"]["structuredContent"];
+    assert_eq!(receipt, &json!({"request_id":id,"status":"applied"}));
+
+    let logged = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(logged["consumed"]["kcal"], 420.0);
+    assert_eq!(
+        logged["entries"][1],
+        json!({"kind":"recipe","meal":"lunch","name":"Bean chili","recipe_id":CHILI,"portions":0.5,
+            "nutrients":{"kcal":210.0,"protein_g":11.0,"carbs_g":26.0,"fat_g":5.0}})
+    );
+
+    // A retry needs no form and adds nothing. Other portions are a conflict.
+    let replay = c.call("log_meal", args.clone()).await;
+    assert_eq!(&replay["result"]["structuredContent"], receipt, "{replay}");
+    let mut conflict = args.clone();
+    conflict["items"][1]["portions"] = json!(0.75);
+    let conflict = c.call("log_meal", conflict).await;
+    let code = &conflict["result"]["structuredContent"]["code"];
+    assert_eq!(code, "JOURNAL_ERROR", "{conflict}");
+    let same = c.call("day", query.clone()).await["result"]["structuredContent"].clone();
+    assert_eq!(same, logged);
+
+    // A new request for the same recipe is noticed. Declining it changes nothing.
+    let mut again = args.clone();
+    again["request_id"] = json!(uuid::Uuid::new_v4());
+    again["items"] = json!([{"recipe_id":CHILI,"portions":1}]);
+    let prompt = c.call("log_meal", again).await;
+    let message = prompt["params"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("• 1 recipe portion — Bean chili\n"),
+        "{message}"
+    );
+    let notice = "\nAlready logged for this date and meal: 0.5 recipe portions — Bean chili";
+    assert!(message.ends_with(notice), "{message}");
+    c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"action":"decline"}}))
+        .await;
+    let declined = c.read().await;
+    let code = &declined["result"]["structuredContent"]["code"];
+    assert_eq!(code, "NOT_CONFIRMED", "{declined}");
+
+    let prompt = c.call("undo", json!({"request_id":id})).await;
+    let expected = format!("Remove these items (offline demo)?\n{preview}");
+    assert_eq!(prompt["params"]["message"], expected, "{prompt}");
+    let result = accept(&mut c, prompt).await;
+    let status = &result["result"]["structuredContent"]["status"];
+    assert_eq!(status, "undone", "{result}");
+    let after = c.call("day", query).await["result"]["structuredContent"].clone();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn recipe_forms_are_declined_like_product_forms() {
+    let mut c = Client::start(true, false).await;
+    let date = tomorrow(&mut c).await;
+    let args = json!({"request_id":uuid::Uuid::new_v4(),"date":date,"meal":"dinner",
+        "items":[{"recipe_id":CHILI,"portions":2}]});
+    for answer in [
+        json!({"action":"cancel"}),
+        json!({"action":"decline"}),
+        json!({"action":"accept","content":{}}),
+        json!({"action":"accept","content":{"confirm":false}}),
+        json!({"action":"accept","content":{"confirm":"true"}}),
+    ] {
+        let prompt = c.call("log_meal", args.clone()).await;
+        assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+        c.send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":answer}))
+            .await;
+        assert!(is_failure(&c.read().await));
+        let day = c.call("day", json!({"date":date})).await;
+        let kcal = &day["result"]["structuredContent"]["consumed"]["kcal"];
+        assert_eq!(kcal, 0.0, "{day}");
+    }
+}
+
+#[tokio::test]
+async fn item_limits_cover_products_and_recipes_together() {
+    let mut c = Client::start(true, false).await;
+    let product = json!({"product_id":BREAD,"amount":1,"unit":"g"});
+    let recipe = |portions: f64| json!({"recipe_id":CHILI,"portions":portions});
+    let args =
+        |items: Vec<Value>| json!({"request_id":uuid::Uuid::new_v4(),"meal":"snack","items":items});
+    let mut full = vec![product.clone(); 6];
+    full.extend(vec![recipe(1.0); 6]);
+    let mut too_many = full.clone();
+    too_many.push(product.clone());
+
+    for (items, positions) in [
+        (vec![recipe(0.01)], 1),
+        (vec![recipe(100.0)], 1),
+        (full, 12),
+    ] {
+        let prompt = c.call("log_meal", args(items)).await;
+        assert_eq!(prompt["method"], "elicitation/create", "{prompt}");
+        let message = prompt["params"]["message"].as_str().unwrap();
+        assert_eq!(message.matches("\n• ").count(), positions, "{message}");
+        // The next message is the receipt, so there was only one form.
+        let result = accept(&mut c, prompt).await;
+        let status = &result["result"]["structuredContent"]["status"];
+        assert_eq!(status, "applied", "{result}");
+    }
+    let total = c.total().await;
+    for items in [
+        vec![],
+        too_many,
+        vec![recipe(0.0)],
+        vec![recipe(0.009)],
+        vec![recipe(-1.0)],
+        vec![recipe(100.01)],
+        vec![product.clone(), recipe(101.0)],
+    ] {
+        let reply = c.call("log_meal", args(items)).await;
+        let code = &reply["result"]["structuredContent"]["code"];
+        assert_eq!(code, "INVALID_MEAL", "{reply}");
+    }
+    let unknown = json!({"recipe_id":BREAD,"portions":1});
+    let reply = c.call("log_meal", args(vec![unknown])).await;
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"code":"DIARY_ERROR","message":"recipe not found"})
+    );
+
+    // Neither mixed, incomplete nor unknown fields ever lead to a form.
+    for item in [
+        json!({"product_id":BREAD,"amount":1,"unit":"g","portions":1}),
+        json!({"product_id":BREAD,"amount":1,"unit":"g","recipe_id":CHILI}),
+        json!({"product_id":BREAD,"amount":1,"unit":"g","recipe_id":CHILI,"portions":1}),
+        json!({"recipe_id":CHILI,"portions":1,"unit":"g"}),
+        json!({"recipe_id":CHILI,"portions":1,"product_id":null}),
+        json!({"recipe_id":CHILI,"amount":1,"unit":"g"}),
+        json!({"product_id":BREAD,"portions":1}),
+        json!({"recipe_id":CHILI}),
+        json!({"recipe_id":CHILI,"portions":"1"}),
+        json!({"recipe_id":CHILI,"portions":1,"note":"x"}),
+        json!({"name":"Cake","kcal":250}),
+        json!({"name":"Cake","nutrients":{"kcal":250}}),
+        json!({}),
+        // Values in the order of the fields are not an object.
+        json!([CHILI, 1]),
+        json!([BREAD, 1, "g"]),
+        json!([{"recipe_id":CHILI,"portions":1}]),
+        json!([]),
+    ] {
+        let reply = c
+            .call("log_meal", args(vec![product.clone(), item.clone()]))
+            .await;
+        assert!(is_failure(&reply), "{item}: {reply}");
+    }
+    assert_eq!(c.total().await, total);
+}
+
+#[tokio::test]
+async fn log_meal_schema_offers_products_or_recipes_only() {
+    let mut c = Client::start(true, false).await;
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = c.read().await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "log_meal");
+    let input = &tool.unwrap()["inputSchema"];
+    let items = &input["properties"]["items"];
+    assert_eq!(
+        (&items["minItems"], &items["maxItems"]),
+        (&json!(1), &json!(12))
+    );
+    let options = input["$defs"]["Portion"]["anyOf"].as_array().unwrap();
+    let fields: Vec<Vec<_>> = options
+        .iter()
+        .map(|option| {
+            let name = option["$ref"].as_str().unwrap().rsplit('/').next();
+            let schema = &input["$defs"][name.unwrap()];
+            assert_eq!(schema["additionalProperties"], false, "{schema}");
+            let fields = schema["properties"].as_object().unwrap();
+            assert_eq!(schema["required"].as_array().unwrap().len(), fields.len());
+            let mut fields: Vec<_> = fields.keys().map(String::as_str).collect();
+            fields.sort_unstable();
+            fields
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            vec!["amount", "product_id", "unit"],
+            vec!["portions", "recipe_id"]
+        ]
+    );
+    let portions = &input["$defs"]["RecipePortion"]["properties"]["portions"];
+    assert_eq!(portions["minimum"].as_f64(), Some(0.01), "{portions}");
+    assert_eq!(portions["maximum"].as_f64(), Some(100.0), "{portions}");
+}
+
+// --- Journal upgrade ---
+
+/// The exact schema of version 1.
+const JOURNAL_V1: &str = "
+    CREATE TABLE requests (
+        id TEXT PRIMARY KEY,
+        settled INTEGER NOT NULL DEFAULT 0,
+        undo INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE entries (
+        id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL REFERENCES requests(id),
+        position INTEGER NOT NULL,
+        product_id TEXT NOT NULL,
+        amount REAL NOT NULL,
+        meal TEXT NOT NULL,
+        date TEXT NOT NULL,
+        seen INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (request_id, position)
+    ) STRICT;
+    PRAGMA user_version = 1;
+    INSERT INTO requests VALUES ('request-1', 0, 0), ('request-2', 0, 2);
+    INSERT INTO entries VALUES
+        ('entry-1', 'request-1', 0, 'product-1', 0.30000000000000004, 'lunch', '2026-01-14', 1),
+        ('entry-2', 'request-1', 1, 'product-2', 50.0, 'lunch', '2026-01-14', 0),
+        ('entry-3', 'request-2', 0, 'product-1', 20.0, 'snack', '2026-01-15', 1);";
+
+/// Starts live servers on one version 1 journal. Listing tools never contacts YAZIO.
+#[tokio::test]
+async fn processes_starting_together_upgrade_the_journal_once() {
+    use sha2::{Digest, Sha256};
+
+    // SQLite counts schema changes, so a second upgrade would show up in the counter.
+    let mut counters = Vec::new();
+    for processes in [1, 2] {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("yazio-butler");
+        std::fs::create_dir(&dir).unwrap();
+        let hash: String = Sha256::digest("user@example.org")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let db = rusqlite::Connection::open(dir.join(format!("{hash}.sqlite3"))).unwrap();
+        db.execute_batch(JOURNAL_V1).unwrap();
+
+        // Every process has to wait for this lock, so none can upgrade before all have started.
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let starts: Vec<_> = (0..processes)
+            .map(|_| {
+                let mut cmd = live();
+                cmd.arg("--allow-writes")
+                    .env("XDG_STATE_HOME", state.path())
+                    .env("YAZIO_CLIENT_ID", CLIENT_ID)
+                    .env("YAZIO_CLIENT_SECRET", CLIENT_SECRET);
+                tokio::spawn(Client::connect(cmd, true))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(starts.iter().all(|start| !start.is_finished()));
+        db.execute_batch("COMMIT").unwrap();
+        for start in starts {
+            let mut c = start.await.unwrap();
+            c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+                .await;
+            let list = c.read().await;
+            assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+        }
+
+        let number = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(number("PRAGMA user_version"), 2);
+        assert_eq!(number("SELECT count(*) FROM requests"), 2);
+        assert_eq!(number("SELECT count(*) FROM entries"), 3);
+        assert_eq!(
+            number("SELECT count(*) FROM entries WHERE kind = 'product'"),
+            3
+        );
+        assert_eq!(number("SELECT sum(seen) FROM entries"), 2);
+        counters.push(number("PRAGMA schema_version"));
+    }
+    assert_eq!(counters[0], counters[1]);
+}
+
+// --- Configuration ---
 
 const BUNDLED: bool = option_env!("BUTLER_DEFAULT_CLIENT_ID").is_some();
 const PASSWORD: &str = "private-password";

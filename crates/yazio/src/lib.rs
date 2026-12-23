@@ -14,7 +14,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use butler_core::{
-    Day, DayTotals, Diary, DiaryError, Entry, Meal, Product, Weighing,
+    Day, DayTotals, Diary, DiaryError, Entries, Entry, Item, Meal, Product, Recipe, Weighing,
     exercise::Exercises,
     intake::Intakes,
     recent::{MAX_ENTRIES, RecentFoods, rank},
@@ -44,6 +44,8 @@ const MAX_QUERY_CHARS: usize = 200;
 const MAX_BATCH: usize = 100;
 /// Largest amount of a single entry, in g or ml.
 const MAX_AMOUNT: f64 = 100_000.0;
+/// Most portions of a single new recipe entry.
+const MAX_PORTIONS: f64 = 100.0;
 
 /// A signed-in YAZIO user's diary. Logs in lazily, on the first request.
 #[derive(Debug)]
@@ -151,9 +153,17 @@ impl Diary for Yazio {
         product.into_product(id)
     }
 
-    /// Lists product entries only. Recipe portions and quick entries have no product, so [`Entry`]
-    /// cannot represent them; they still count towards [`Diary::day`].
-    async fn entries(&self, date: Date) -> Result<Vec<Entry>, DiaryError> {
+    async fn recipe(&self, id: Uuid) -> Result<Recipe, DiaryError> {
+        ensure(!id.is_nil())?;
+        let recipe = self.http.find(&format!("/recipes/{id}")).await;
+        let recipe: wire::Recipe = recipe.map_err(|error| match error {
+            DiaryError::NotFound => DiaryError::RecipeNotFound,
+            error => error,
+        })?;
+        recipe.into_recipe(id)
+    }
+
+    async fn entries(&self, date: Date) -> Result<Entries, DiaryError> {
         let query = [("date", date_query(date)?)];
         let items: wire::ConsumedItems = self.http.get(CONSUMED_ITEMS, &query).await?;
         items.into_entries(date)
@@ -197,13 +207,14 @@ impl Diary for Yazio {
         saved::read(&self.http, kind, name).await
     }
 
+    /// The format for recipes is known only from the public yazio-mcp client, never verified live.
     async fn add(&self, entries: &[Entry]) -> Result<(), DiaryError> {
         if entries.is_empty() {
             return Ok(());
         }
         ensure(is_valid_batch(entries.iter().map(|entry| entry.id)))?;
         ensure(entries.iter().all(is_valid_entry))?;
-        let body = wire::NewItems::new(entries);
+        let body = wire::NewItems::new(entries)?;
         self.http.write(Method::POST, CONSUMED_ITEMS, &body).await
     }
 
@@ -249,8 +260,14 @@ fn is_valid_batch(ids: impl ExactSizeIterator<Item = Uuid>) -> bool {
 }
 
 fn is_valid_entry(entry: &Entry) -> bool {
-    !entry.product_id.is_nil()
-        && entry.amount > 0.0
-        && entry.amount <= MAX_AMOUNT
-        && is_valid_date(entry.date)
+    let (food_id, quantity, max) = match entry.item {
+        Item::Product { product_id, amount } => (product_id, amount, MAX_AMOUNT),
+        Item::Recipe {
+            recipe_id,
+            portions,
+        } => (recipe_id, portions, MAX_PORTIONS),
+        // Not writable yet.
+        Item::Quick { .. } => return false,
+    };
+    !food_id.is_nil() && quantity > 0.0 && quantity <= max && is_valid_date(entry.date)
 }

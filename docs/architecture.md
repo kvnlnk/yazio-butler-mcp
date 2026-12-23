@@ -14,8 +14,8 @@ sequenceDiagram
     alt Known ID
         Server-->>Client: Check payload and report prior outcome
     else New request
-        Server->>Diary: Resolve products and units
-        Server->>Diary: Read product entries of the date
+        Server->>Diary: Resolve products, units and recipes
+        Server->>Diary: Read products and recipes of the date
         Server->>Client: Elicit confirmation with preview
         Client->>User: Show date, meal, items, totals and any duplicate notice
         User-->>Client: Confirm or decline
@@ -35,7 +35,10 @@ sequenceDiagram
 ## Decisions
 
 - A subprocess keeps credentials on the same host as the MCP client. There is no remote authentication service.
-- Domain amounts use the product base unit. Conversion from the API nutrient basis happens in the adapter. Totals retain full precision until display.
+- An entry is a product with an amount or a recipe with portions, never a mix. Quick entries are a third kind in the types and the journal, but the input, the journal and both diaries refuse to write them.
+- The diary reports the IDs of rows that it cannot read as products or recipes. If one of them belongs to Butler, reading has failed. Taking it for absent could turn a failed undo into a success.
+- The journal upgrades itself in one transaction and reads its version under the write lock. Parallel starts therefore upgrade it once, and a failure leaves the old version.
+- Domain amounts use the product base unit, and recipes count in portions. Conversion from the API nutrient basis happens in the adapter. Totals retain full precision until display.
 - Only a successful form response with an explicit positive answer authorizes a change. The server trusts the client to deliver the human response. Each new confirmation is scoped to the resolved request held in that call.
 - A SQLite transaction reserves the operation before network I/O. A crash between reservation and transmission can leave an unresolved request. This is preferable to automatically adding another meal.
 - Remote operations lack a cross-system transaction. A lost response, delayed reads, reassigned IDs and edits in the app can limit reconciliation. Undo checks the original dates and values. The API may change between the read and deletion.
