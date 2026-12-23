@@ -308,12 +308,12 @@ First check that `yazio` is connected and lists the right tools for its mode. Li
 
 | Mode | Arguments | Tools | Next check |
 | --- | --- | --- | --- |
-| Demo | `serve --demo` | All six | Demo question |
-| Demo, read-only | `serve --demo --read-only` | Four read tools | Demo question |
-| Live, read-only | `serve --read-only` or `serve` | Four read tools | Live read, only with permission |
-| Live, writes | `serve --allow-writes` | All six | Live read, only with permission |
+| Demo | `serve --demo` | All eight | Demo question |
+| Demo, read-only | `serve --demo --read-only` | Five read tools | Demo question |
+| Live, read-only | `serve --read-only` or `serve` | Five read tools | Live read, only with permission |
+| Live, writes | `serve --allow-writes` | All eight | Live read, only with permission |
 
-The four read tools are `day`, `period`, `find_food` and `recent_foods`. The other two are `log_meal` and `undo`.
+The five read tools are `day`, `period`, `find_food`, `recent_foods` and `saved_foods`. The other three are `log_meal`, `track` and `undo`.
 
 **Demo question.** Ask "How much have I logged today?" The assistant must call `day` and report 369 kcal. This value only applies to a freshly started demo.
 
@@ -460,7 +460,7 @@ Report each line as **passed**, **not checked** or **failed**. Do not count a re
 - [ ] Binary installed at its absolute path
 - [ ] Client, scope and mode of the single `yazio` entry
 - [ ] Other servers and settings unchanged
-- [ ] After a restart, the client lists the tools for its mode: four if read-only, otherwise six
+- [ ] After a restart, the client lists the tools for its mode: five if read-only, otherwise eight
 - [ ] Demo only: `day` returned 369 kcal through the client
 - [ ] Skill installed, kept or skipped
 - [ ] Live: launcher loaded its settings
@@ -471,7 +471,7 @@ An assistant usually cannot restart its own session. It should then report the c
 
 ## Update
 
-Your registration, mode, credentials and journal stay as they are. Update the source first. This stops if you have local edits or are on another branch. In that case, decide yourself how to proceed.
+Your registration, mode and credentials stay as they are. If you have used live writes, the first start of a newer version with `--allow-writes` may upgrade the local journal to a format that older versions refuse. Update the source first. This stops if you have local edits or are on another branch. In that case, decide yourself how to proceed.
 
 ```bash
 (
@@ -484,11 +484,15 @@ Your registration, mode, credentials and journal stay as they are. Update the so
 )
 ```
 
-Repeat the build block from [step 2](#2-get-the-source-and-build). If it succeeds, run the [step 3](#3-install-the-binary) block again. It replaces only a binary that it installed itself and prints the path of the previous version.
+Repeat the build block from [step 2](#2-get-the-source-and-build). If it succeeds, stop every Butler server before you install, including those of other clients and directories. If you have used live writes, also [copy the journal](SECURITY.md#update-the-journal) and its companion files to a private place now. Leave the clients closed until the installation is done.
 
-Restart the client and repeat [step 5](#5-verify-the-connection) for your current mode. In a live mode, an assistant needs your permission again before it calls a tool.
+Then run the [step 3](#3-install-the-binary) block again. It replaces only a binary that it installed itself and prints the path of the previous version.
+
+Start the client again and repeat [step 5](#5-verify-the-connection) for your current mode. In a live mode, an assistant needs your permission again before it calls a tool.
 
 To go back, run the step 3 block with `new=` set to the printed path of the previous version, then restart. All installed versions stay in `~/.local/share/yazio-butler/installed`, so this also works after several updates.
+
+This restores only the program. If the journal was upgraded in between, the previous version does not start with `--allow-writes`. Stop all servers and restore your copy of the journal as described in [Update the journal](SECURITY.md#update-the-journal). The copy does not know later writes, so those can no longer be undone or recognized as repeated. Check them in the app.
 
 The skill is not updated automatically. Compare your copy with the new version first.
 
@@ -539,7 +543,7 @@ This keeps your credentials, configuration backups, checkout and write journal. 
 | `Set both YAZIO_CLIENT_ID and YAZIO_CLIENT_SECRET` | Unset both, or set both for [your own OAuth client](docs/hermes.md#connect-a-real-account). |
 | `Need your own ... (mode 700) and ... (mode 600)` | Check that the credentials exist and belong to you. Then set the modes with `chmod`. |
 | Not connected, or an old tool list | Check the absolute path, scope and directory, then restart the client. |
-| `log_meal` and `undo` are missing | The server is read-only, in the demo or live. This is the intended live default. |
+| `log_meal`, `track` and `undo` are missing | The server is read-only, in the demo or live. This is the intended live default. |
 | `DIARY_ERROR` with `authentication failed` | Check the credentials privately, then restart the client. |
 
 For other codes and uncertain writes, see [Errors](docs/tools.md#errors) and [Receipts](docs/tools.md#receipts). Claude Code has its own [troubleshooting table](docs/claude-code.md#troubleshooting).
