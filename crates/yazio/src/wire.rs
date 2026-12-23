@@ -4,7 +4,7 @@ use butler_core::{
 };
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::MAX_AMOUNT;
@@ -317,6 +317,16 @@ struct ConsumedRecipe {
     portion_count: f64,
 }
 
+#[derive(Deserialize)]
+struct ConsumedQuick {
+    id: Uuid,
+    date: String,
+    daytime: Meal,
+    name: String,
+    /// A map, because a derived struct would also accept an array with values by position.
+    nutrients: Map<String, Value>,
+}
+
 impl ConsumedItems {
     pub fn into_entries(self, date: Date) -> Result<Entries, DiaryError> {
         let mut rows = self
@@ -349,8 +359,10 @@ impl ConsumedItems {
             let recipe = ConsumedRecipe::deserialize(item).ok()?;
             recipe.into_entry(date).ok()
         });
-        // Quick entries are not writable yet, so there is nothing to compare them with.
-        read(self.simple_products, |_, _| None);
+        read(self.simple_products, |item, date| {
+            let quick = ConsumedQuick::deserialize(item).ok()?;
+            quick.into_entry(date).ok()
+        });
         Ok(Entries {
             rows,
             other_ids,
@@ -390,6 +402,28 @@ impl ConsumedRecipe {
     }
 }
 
+impl ConsumedQuick {
+    /// Keeps the name as it is, so that any change to an own entry stays visible. Only calories are
+    /// required. An unusable macro counts as absent, so it never hides the row, but an own entry
+    /// that was sent with this macro counts as changed.
+    fn into_entry(self, date: Date) -> Result<Entry, DiaryError> {
+        check(is_on(&self.date, date))?;
+        let value = |key: &str| self.nutrients.get(key).and_then(Value::as_f64);
+        Ok(Entry {
+            id: self.id,
+            item: Item::Quick {
+                kcal: value("energy.energy").ok_or(DiaryError::InvalidResponse)?,
+                protein_g: value("nutrient.protein"),
+                carbs_g: value("nutrient.carb"),
+                fat_g: value("nutrient.fat"),
+                name: self.name,
+            },
+            meal: self.daytime,
+            date,
+        })
+    }
+}
+
 /// Local wall-clock time of every new entry. [`Entry`] has no time of day, so it is midnight.
 fn written_at(date: Date) -> String {
     format!("{date} 00:00:00")
@@ -404,8 +438,29 @@ fn is_on(date_time: &str, date: Date) -> bool {
 pub struct NewItems {
     products: Vec<NewProduct>,
     recipe_portions: Vec<NewRecipePortion>,
-    /// Always empty, because quick entries are not writable yet.
-    simple_products: [(); 0],
+    simple_products: Vec<NewQuick>,
+}
+
+#[derive(Serialize)]
+struct NewQuick {
+    id: Uuid,
+    date: String,
+    daytime: Meal,
+    name: String,
+    nutrients: NewNutrients,
+}
+
+/// A macro that was not given is left out. Zero would be a claim.
+#[derive(Serialize)]
+struct NewNutrients {
+    #[serde(rename = "energy.energy")]
+    kcal: f64,
+    #[serde(rename = "nutrient.protein", skip_serializing_if = "Option::is_none")]
+    protein: Option<f64>,
+    #[serde(rename = "nutrient.carb", skip_serializing_if = "Option::is_none")]
+    carbs: Option<f64>,
+    #[serde(rename = "nutrient.fat", skip_serializing_if = "Option::is_none")]
+    fat: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -430,12 +485,12 @@ struct NewProduct {
 }
 
 impl NewItems {
-    /// Refuses the whole batch if any entry cannot be sent.
-    pub fn new(entries: &[Entry]) -> Result<Self, DiaryError> {
+    /// Expects entries that were checked before.
+    pub fn new(entries: &[Entry]) -> Self {
         let mut new = Self {
             products: Vec::new(),
             recipe_portions: Vec::new(),
-            simple_products: [],
+            simple_products: Vec::new(),
         };
         for entry in entries {
             let date = written_at(entry.date);
@@ -459,10 +514,27 @@ impl NewItems {
                     daytime: entry.meal,
                     portion_count: portions,
                 }),
-                Item::Quick { .. } => return Err(DiaryError::Rejected),
+                Item::Quick {
+                    ref name,
+                    kcal,
+                    protein_g,
+                    carbs_g,
+                    fat_g,
+                } => new.simple_products.push(NewQuick {
+                    id: entry.id,
+                    date,
+                    daytime: entry.meal,
+                    name: name.clone(),
+                    nutrients: NewNutrients {
+                        kcal,
+                        protein: protein_g,
+                        carbs: carbs_g,
+                        fat: fat_g,
+                    },
+                }),
             }
         }
-        Ok(new)
+        new
     }
 }
 

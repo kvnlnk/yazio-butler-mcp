@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use butler_core::{Diary, DiaryError, Entry, Item, Meal};
+use butler_core::{Diary, DiaryError, Entry, Item, Meal, quick};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -46,7 +46,7 @@ pub struct Receipt {
 pub enum JournalError {
     #[error("the local journal is unavailable; the outcome may be unknown")]
     Storage,
-    #[error("the request needs distinct entries with positive amounts")]
+    #[error("the request needs distinct entries with valid amounts and names")]
     InvalidRequest,
     #[error("the request or entry ID was already used for different entries")]
     Conflict,
@@ -85,8 +85,7 @@ const REQUESTS: &str = "
         undo INTEGER NOT NULL DEFAULT 0
     ) STRICT;";
 /// `food_id` and `quantity`: product and base units, or recipe and portions.
-/// `name` to `fat_g`: quick entries only, with the name as sent. Nothing writes them yet, but they
-/// need no further upgrade.
+/// `name` to `fat_g`: quick entries only, with the name as sent. A macro that was not sent is null.
 /// `seen`: the diary listed the entry at least once.
 const ENTRIES: &str = "
     CREATE TABLE entries (
@@ -225,8 +224,7 @@ impl Journal {
             | Item::Recipe {
                 portions: quantity, ..
             } => quantity.is_finite() && quantity > 0.0,
-            // Not writable yet.
-            Item::Quick { .. } => false,
+            Item::Quick { .. } => quick::is_valid(&e.item),
         });
         if entries.is_empty() || ids.len() != entries.len() || !valid_items {
             return Err(JournalError::InvalidRequest);
@@ -601,7 +599,33 @@ fn unchanged(own: &Entry, now: &Entry) -> bool {
                 portions: now,
             },
         ) => recipe_id == id && close(*portions, *now),
-        (own, now) => own == now,
+        (
+            Item::Quick {
+                name,
+                kcal,
+                protein_g,
+                carbs_g,
+                fat_g,
+            },
+            Item::Quick {
+                name: now_name,
+                kcal: now_kcal,
+                protein_g: now_protein,
+                carbs_g: now_carbs,
+                fat_g: now_fat,
+            },
+        ) => {
+            // The diary may add macros that were not sent.
+            let kept = |own: &Option<f64>, now: &Option<f64>| {
+                own.is_none_or(|own| now.is_some_and(|now| close(own, now)))
+            };
+            name == now_name
+                && close(*kcal, *now_kcal)
+                && kept(protein_g, now_protein)
+                && kept(carbs_g, now_carbs)
+                && kept(fat_g, now_fat)
+        }
+        _ => false,
     };
     same_item && (own.id, own.meal, own.date) == (now.id, now.meal, now.date)
 }

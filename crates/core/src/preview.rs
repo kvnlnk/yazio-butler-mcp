@@ -1,21 +1,23 @@
 //! Validate all quantities and build a preview from the exact records to be sent.
-use crate::{Diary, DiaryError, Entry, Item, Meal, Product, Recipe, Unit};
+use crate::{Diary, DiaryError, Entry, Item, Meal, Product, Recipe, Unit, quick};
 use jiff::civil::Date;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
 use std::{fmt, marker::PhantomData};
 use uuid::Uuid;
 
-/// Never both. Quick entries are not accepted yet.
+/// Exactly one kind.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(
     untagged,
-    expecting = "each item needs exactly product_id, amount and unit, or recipe_id and portions"
+    expecting = "each item needs exactly product_id, amount and unit, or recipe_id and portions, or name and kcal with optional protein_g, carbs_g and fat_g"
 )]
 pub enum Portion {
     #[serde(deserialize_with = "object")]
     Product(ProductPortion),
     #[serde(deserialize_with = "object")]
     Recipe(RecipePortion),
+    #[serde(deserialize_with = "object")]
+    Quick(QuickPortion),
 }
 
 /// Derived structs also accept their values as an array, which the input schema does not allow.
@@ -58,6 +60,22 @@ pub struct RecipePortion {
     pub portions: f64,
 }
 
+/// Food without a product. Values are for the whole entry. Omit unknown macros.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuickPortion {
+    #[schemars(length(min = 1, max = 80))]
+    pub name: String,
+    #[schemars(range(min = 0, max = 10000))]
+    pub kcal: f64,
+    #[schemars(range(min = 0, max = 1000))]
+    pub protein_g: Option<f64>,
+    #[schemars(range(min = 0, max = 1000))]
+    pub carbs_g: Option<f64>,
+    #[schemars(range(min = 0, max = 1000))]
+    pub fat_g: Option<f64>,
+}
+
 /// What the diary knows about an [`Item`]. A quick entry describes itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Details {
@@ -84,38 +102,65 @@ pub enum PreviewError {
     Quantity,
     #[error("recipe portions must be 0.01 to 100")]
     Portions,
+    #[error(
+        "a quick entry needs a printable name of 1 to 80 characters, 0 to 10000 kcal and 0 to 1000 g of each given macro"
+    )]
+    Quick,
     #[error(transparent)]
     Diary(#[from] DiaryError),
 }
 
 impl Portion {
-    /// The item exactly as requested.
+    /// The item exactly as it would be sent. Only the name of a quick entry can differ from the
+    /// request, and the same request always leads to the same item.
     pub fn item(&self) -> Item {
-        match *self {
-            Self::Product(ProductPortion {
-                product_id, amount, ..
-            }) => Item::Product { product_id, amount },
-            Self::Recipe(RecipePortion {
-                recipe_id,
-                portions,
-            }) => Item::Recipe {
-                recipe_id,
-                portions,
+        match self {
+            Self::Product(portion) => Item::Product {
+                product_id: portion.product_id,
+                amount: portion.amount,
             },
+            Self::Recipe(portion) => Item::Recipe {
+                recipe_id: portion.recipe_id,
+                portions: portion.portions,
+            },
+            Self::Quick(portion) => portion.item(),
         }
     }
 
-    async fn resolve(&self, diary: &dyn Diary) -> Result<Details, PreviewError> {
-        if let Self::Recipe(recipe) = self
-            && !(0.01..=100.).contains(&recipe.portions)
-        {
-            return Err(PreviewError::Portions);
+    async fn resolve(&self, diary: &dyn Diary) -> Result<(Item, Details), PreviewError> {
+        let item = self.item();
+        match self {
+            Self::Recipe(recipe) if !(0.01..=100.).contains(&recipe.portions) => {
+                return Err(PreviewError::Portions);
+            }
+            // The length counts as requested, because characters may be lost in the item.
+            Self::Quick(portion)
+                if portion.name.chars().count() > quick::MAX_NAME_CHARS
+                    || !quick::is_valid(&item) =>
+            {
+                return Err(PreviewError::Quick);
+            }
+            _ => {}
         }
-        let details = Details::load(diary, &self.item()).await?;
+        let details = Details::load(diary, &item).await?;
         if let (Self::Product(portion), Details::Product(product)) = (self, &details) {
             portion.validate(product)?;
         }
-        Ok(details)
+        Ok((item, details))
+    }
+}
+
+impl QuickPortion {
+    fn item(&self) -> Item {
+        // Adding zero turns a negative zero into a plain one.
+        let grams = |value: Option<f64>| value.map(|value| value + 0.);
+        Item::Quick {
+            name: quick::clean_name(&self.name),
+            kcal: self.kcal + 0.,
+            protein_g: grams(self.protein_g),
+            carbs_g: grams(self.carbs_g),
+            fat_g: grams(self.fat_g),
+        }
     }
 }
 
@@ -142,10 +187,10 @@ pub async fn prepare(
     }
     let mut resolved = Vec::with_capacity(items.len());
     for portion in items {
-        let details = portion.resolve(diary).await?;
+        let (item, details) = portion.resolve(diary).await?;
         let entry = Entry {
             id: Uuid::new_v4(),
-            item: portion.item(),
+            item,
             meal,
             date,
         };
@@ -155,10 +200,7 @@ pub async fn prepare(
 }
 
 fn label(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_alphanumeric() || " .,%()-/+&’'".contains(*c))
-        .take(80)
-        .collect()
+    raw.chars().filter(quick::is_plain).take(80).collect()
 }
 
 fn symbol(unit: Unit) -> &'static str {
@@ -170,16 +212,18 @@ fn symbol(unit: Unit) -> &'static str {
 
 /// How an item is shown in a form.
 struct Line {
-    /// The exact quantity, with its unit.
+    /// The exact quantity with its unit, or all given values of a quick entry.
     quantity: String,
     name: String,
     brand: Option<String>,
     kcal: f64,
-    protein_g: f64,
+    /// Missing if a quick entry does not tell.
+    protein_g: Option<f64>,
 }
 
 impl Line {
-    /// Returns nothing if the details belong to another product or recipe.
+    /// Returns nothing if the details belong to another product or recipe, or if a quick entry could
+    /// not be shown exactly as it is.
     fn new(item: &Item, details: &Details) -> Option<Self> {
         match (item, details) {
             (Item::Product { product_id, amount }, Details::Product(product))
@@ -190,7 +234,7 @@ impl Line {
                     name: label(&product.name),
                     brand: product.brand.as_deref().map(label),
                     kcal: product.per_100.kcal * amount / 100.,
-                    protein_g: product.per_100.protein_g * amount / 100.,
+                    protein_g: Some(product.per_100.protein_g * amount / 100.),
                 })
             }
             (
@@ -206,7 +250,7 @@ impl Line {
                     name: label(&recipe.name),
                     brand: None,
                     kcal: recipe.per_portion.kcal * portions,
-                    protein_g: recipe.per_portion.protein_g * portions,
+                    protein_g: Some(recipe.per_portion.protein_g * portions),
                 })
             }
             (
@@ -214,16 +258,29 @@ impl Line {
                     name,
                     kcal,
                     protein_g,
-                    ..
+                    carbs_g,
+                    fat_g,
                 },
                 Details::Quick,
-            ) => Some(Self {
-                quantity: format!("{kcal} kcal quick entry"),
-                name: label(name),
-                brand: None,
-                kcal: *kcal,
-                protein_g: protein_g.unwrap_or_default(),
-            }),
+            ) if quick::is_valid(item) => {
+                let mut quantity = format!("{kcal} kcal quick entry, ");
+                match protein_g {
+                    Some(grams) => quantity.push_str(&format!("{grams} g protein")),
+                    None => quantity.push_str("protein not given"),
+                }
+                for (grams, nutrient) in [(carbs_g, "carbs"), (fat_g, "fat")] {
+                    if let Some(grams) = grams {
+                        quantity.push_str(&format!(", {grams} g {nutrient}"));
+                    }
+                }
+                Some(Self {
+                    quantity,
+                    name: name.clone(),
+                    brand: None,
+                    kcal: *kcal,
+                    protein_g: *protein_g,
+                })
+            }
             _ => None,
         }
     }
@@ -262,19 +319,25 @@ pub fn describe(items: &[(Entry, Details)]) -> Result<String, PreviewError> {
     let (first, _) = items.first().ok_or(PreviewError::Size)?;
     let mut lines = vec![format!("{} · {:?}", first.date, first.meal)];
     let (mut energy, mut protein) = (0., 0.);
+    let mut incomplete = "";
     for (entry, details) in items {
         let line = Line::new(&entry.item, details)
             .filter(|_| entry.date == first.date && entry.meal == first.meal)
             .ok_or(DiaryError::InvalidResponse)?;
         energy += line.kcal;
-        protein += line.protein_g;
+        match line.protein_g {
+            Some(grams) => protein += grams,
+            None => incomplete = " (incomplete)",
+        }
         if line.name.trim().is_empty() || !energy.is_finite() || !protein.is_finite() {
             return Err(DiaryError::InvalidResponse.into());
         }
         let brand = line.brand.map(|b| format!(" ({b})")).unwrap_or_default();
         lines.push(format!("• {} — {}{brand}", line.quantity, line.name));
     }
-    lines.push(format!("{energy:.0} kcal · {protein:.1} g protein"));
+    lines.push(format!(
+        "{energy:.0} kcal · {protein:.1} g protein{incomplete}"
+    ));
     Ok(lines.join("\n"))
 }
 #[cfg(test)]
@@ -331,6 +394,16 @@ mod tests {
         eaten(Item::Recipe {
             recipe_id: Uuid::nil(),
             portions,
+        })
+    }
+    fn quick(name: &str, kcal: f64, macros: [Option<f64>; 3]) -> Entry {
+        let [protein_g, carbs_g, fat_g] = macros;
+        eaten(Item::Quick {
+            name: name.into(),
+            kcal,
+            protein_g,
+            carbs_g,
+            fat_g,
         })
     }
 
@@ -427,13 +500,7 @@ mod tests {
 
     #[test]
     fn details_of_another_kind_are_refused() {
-        let quick = eaten(Item::Quick {
-            name: "Cake".into(),
-            kcal: 250.,
-            protein_g: None,
-            carbs_g: None,
-            fat_g: None,
-        });
+        let quick = quick("Cake", 250., [None; 3]);
         for (entry, details) in [
             (grams(1.), Details::Recipe(chili())),
             (portions(1.), Details::Product(skyr())),
@@ -442,8 +509,101 @@ mod tests {
         ] {
             assert!(describe(&[(entry, details)]).is_err());
         }
-        let message = describe_addition(&[(quick.clone(), Details::Quick)], &[quick]).unwrap();
-        assert!(message.ends_with("\n• 250 kcal quick entry — Cake\n250 kcal · 0.0 g protein"));
+    }
+
+    #[test]
+    fn quick_entries_show_every_given_value_exactly() {
+        let line = |entry: &Entry| {
+            let message = describe_addition(
+                &[(entry.clone(), Details::Quick)],
+                // The notice ignores quick entries.
+                std::slice::from_ref(entry),
+            );
+            message.unwrap().split_once('\n').unwrap().1.to_owned()
+        };
+        for (macros, expected) in [
+            (
+                [None; 3],
+                "• 250.125 kcal quick entry, protein not given — Cake\n\
+                 250 kcal · 0.0 g protein (incomplete)",
+            ),
+            (
+                [None, Some(0.), Some(12.345)],
+                "• 250.125 kcal quick entry, protein not given, 0 g carbs, 12.345 g fat — Cake\n\
+                 250 kcal · 0.0 g protein (incomplete)",
+            ),
+            (
+                [Some(0.), None, None],
+                "• 250.125 kcal quick entry, 0 g protein — Cake\n250 kcal · 0.0 g protein",
+            ),
+            (
+                [Some(3.25), Some(40.), Some(9.5)],
+                "• 250.125 kcal quick entry, 3.25 g protein, 40 g carbs, 9.5 g fat — Cake\n\
+                 250 kcal · 3.2 g protein",
+            ),
+        ] {
+            assert_eq!(line(&quick("Cake", 250.125, macros)), expected);
+        }
+
+        // One unknown value makes the sum of the whole meal incomplete.
+        let items = [
+            (quick("Cake", 250., [None; 3]), Details::Quick),
+            (grams(100.), Details::Product(skyr())),
+        ];
+        let message = describe(&items).unwrap();
+        assert!(
+            message.ends_with("\n310 kcal · 11.0 g protein (incomplete)"),
+            "{message}"
+        );
+
+        // A name that would be shown differently from what is sent is never shown at all.
+        for name in ["Ca\nke", " Cake", "\u{202e}Cake", "", " "] {
+            let entry = quick(name, 250., [None; 3]);
+            assert!(describe(&[(entry, Details::Quick)]).is_err(), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_items_are_cleaned_the_same_way_every_time() {
+        let demo = crate::demo::Demo::new(Date::MIN);
+        let portion = |name: &str, kcal| {
+            Portion::Quick(QuickPortion {
+                name: name.into(),
+                kcal,
+                protein_g: Some(-0.),
+                carbs_g: None,
+                fat_g: None,
+            })
+        };
+        let asked = [portion(" Ca\n\u{202e}ke\u{7} ", -0.)];
+        let resolved = prepare(&demo, Date::MIN, Meal::Breakfast, &asked).await;
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved[0].0.item, asked[0].item());
+        assert_eq!(
+            resolved[0].0.item,
+            quick("Cake", 0., [Some(0.), None, None]).item
+        );
+        let message = describe(&resolved).unwrap();
+        assert!(
+            message.contains("\n• 0 kcal quick entry, 0 g protein — Cake\n"),
+            "{message}"
+        );
+
+        let padded = format!("a{}", "\n".repeat(79));
+        let too_long = format!("{padded}\n");
+        for (name, kcal, valid) in [
+            (padded.as_str(), 1., true),
+            (too_long.as_str(), 1., false),
+            ("\n\u{202e} ", 1., false),
+            ("Cake", 10_000.01, false),
+            ("Cake", f64::NAN, false),
+        ] {
+            let result = prepare(&demo, Date::MIN, Meal::Snack, &[portion(name, kcal)]).await;
+            match result {
+                Ok(_) => assert!(valid, "{name:?} {kcal}"),
+                Err(error) => assert!(!valid && matches!(error, PreviewError::Quick), "{error}"),
+            }
+        }
     }
 
     #[tokio::test]

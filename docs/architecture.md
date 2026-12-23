@@ -15,7 +15,7 @@ sequenceDiagram
         Server-->>Client: Check payload and report prior outcome
     else New request
         Server->>Diary: Resolve products, units and recipes
-        Server->>Diary: Read products and recipes of the date
+        Server->>Diary: Read entries of the date
         Server->>Client: Elicit confirmation with preview
         Client->>User: Show date, meal, items, totals and any duplicate notice
         User-->>Client: Confirm or decline
@@ -35,8 +35,10 @@ sequenceDiagram
 ## Decisions
 
 - A subprocess keeps credentials on the same host as the MCP client. There is no remote authentication service.
-- An entry is a product with an amount or a recipe with portions, never a mix. Quick entries are a third kind in the types and the journal, but the input, the journal and both diaries refuse to write them.
-- The diary reports the IDs of rows that it cannot read as products or recipes. If one of them belongs to Butler, reading has failed. Taking it for absent could turn a failed undo into a success.
+- An entry is a product with an amount, a recipe with portions or a quick entry with a name and its own values, never a mix.
+- The name of a quick entry is the only text that a model can put into the diary. It is cleaned once, before the preview, and the form, the journal and both diaries refuse any other form of it. What the user confirms is therefore what is sent.
+- Reading back a quick entry compares only what was sent. Macros added by the diary are not a change, while a missing sent value is.
+- The diary reports the IDs of rows that it cannot read. If one of them belongs to Butler, reading has failed. Taking it for absent could turn a failed undo into a success.
 - The journal upgrades itself in one transaction and reads its version under the write lock. Parallel starts therefore upgrade it once, and a failure leaves the old version.
 - Domain amounts use the product base unit, and recipes count in portions. Conversion from the API nutrient basis happens in the adapter. Totals retain full precision until display.
 - Only a successful form response with an explicit positive answer authorizes a change. The server trusts the client to deliver the human response. Each new confirmation is scoped to the resolved request held in that call.

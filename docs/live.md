@@ -51,9 +51,9 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Call `saved_foods` with each `kind`. Confirm that all four list endpoints answer and that empty lists are complete. Compare names, items and quantities with the app.
 - [ ] Confirm that `amount` in saved meals and favorites is in the product's base unit, also for an item saved as a serving. Check that the nutrients of a quick item in a saved meal cover the whole item.
 - [ ] Confirm that `kind: recipes` lists only the user's own recipes and that `per_portion` matches the app.
-- [ ] Log the products and recipes of a saved meal and undo them. Check that the saved meal itself is unchanged.
+- [ ] Log all items of a saved meal, including a quick item, and undo them. Check that the saved meal itself is unchanged.
 - [ ] Compare the `recipe_id` of a recipe in `day` with the one in `saved_foods`.
-- [ ] Confirm that the consumed items always include all three lists, even when empty. Without them, recipes cannot be logged or undone.
+- [ ] Confirm that the consumed items always include all three lists, even when empty. Without them, recipes and quick entries cannot be logged or undone.
 - [ ] Compare one solid and one liquid product, the search results and the values per 100 units against package labels.
 
 ### Writing
@@ -72,6 +72,11 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Read the raw `date` of a logged recipe. Confirm that YAZIO returns exactly the submitted `YYYY-MM-DD 00:00:00`. With any other time, Butler treats its own recipe as changed, so it is never `applied` and cannot be undone.
 - [ ] Find out whether the app can change the time of a logged recipe. If so, change it and check that undo removes nothing.
 - [ ] Log an own recipe and one that is not your own, if `day` lists such a recipe.
+- [ ] Log a quick entry with only calories and one with all macros. Check that YAZIO accepts both, that the receipts are `applied` and that the app shows the same names, values, date and meal.
+- [ ] Read the raw row of a quick entry. Find out whether YAZIO adds missing macros, rounds values, changes the name or returns another time than the submitted midnight. Except for added macros, Butler treats all of these as a change, so the entry is never `applied` and cannot be undone.
+- [ ] Log a quick entry with 0 kcal and one with a name of 80 characters. Check that YAZIO neither refuses nor shortens them.
+- [ ] Log a product, a recipe and a quick entry together. Check that a replay changes nothing and that one undo removes all three.
+- [ ] Change the name, calories or a macro of a logged quick entry in the app. Check that undo refuses to remove anything.
 - [ ] Update a journal of the previous format after [making a copy](../SECURITY.md#update-the-journal). Replay and undo an operation from before the update.
 
 ### Clients

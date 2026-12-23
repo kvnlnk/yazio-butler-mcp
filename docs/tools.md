@@ -11,7 +11,7 @@ Discover exact JSON schemas with MCP `tools/list`. Dates are local calendar date
 | `find_food` | `query` | Up to five products with `id`, name, brand, base unit and `per_100` nutrients. |
 | `recent_foods` | Optional `meal` | Up to 15 products from the last 100 diary entries, most often logged first. See [Recent foods](#recent-foods). |
 | `saved_foods` | Required `kind`, either `meals`, `recipes` or `favorites`. Optional `name` | Up to 15 saved meals, own recipes or favorites. See [Saved foods](#saved-foods). |
-| `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items`, each a product or a recipe | Receipt after one confirmation. Use the same ID and exact arguments for a status check. See [Example meal](#example-meal). |
+| `log_meal` | Unique `request_id` UUID, optional `date`, `meal`, 1–12 `items`, each a product, a recipe or a quick entry | Receipt after one confirmation. Use the same ID and exact arguments for a status check. See [Example meal](#example-meal). |
 | `undo` | The original `request_id` | A fresh confirmation and removal of the operation's unchanged entries on their original date. |
 
 ## Day entries
@@ -32,7 +32,7 @@ Unknown fields are omitted. `entries_complete` is false if a required detail cou
 
 Never add up entries to get daily totals. `consumed` comes from the diary itself.
 
-To repeat a meal, pass the `product_id`, `amount` and `unit` of its products and the `recipe_id` and `portions` of its recipes to `log_meal` with a fresh `request_id` and the new date. Quick entries cannot be logged yet. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
+To repeat a meal, pass the `product_id`, `amount` and `unit` of its products, the `recipe_id` and `portions` of its recipes and the `name` and given `nutrients` of its quick entries to `log_meal` with a fresh `request_id` and the new date. Each distinct product or recipe costs one extra request, and nothing is cached between calls. All three kinds have been [read live](live.md#follow-up-test) on one account. The nutrients of recipes have not been compared with an independent source.
 
 ## Day exercises
 
@@ -116,20 +116,21 @@ A call returns at most 15 meals, recipes or favorites. `complete` is false if th
 
 Each call reads one list, or two for `favorites`, and then at most 40 products and recipes in total. Each of them is requested at most once per call, even if it fails, and nothing is cached between calls. Meals are filtered before any details are loaded. Recipes and favorites have no name in their lists, so a filter has to load details first and can reach the limit before it finds everything. The limit of 40 counts every detail request sent. If one is refused with HTTP 401, the call fails at once without repeating it, and the next call renews the token. Logging in, renewing a token and the single repeat of a list refused with HTTP 401 are not included in these counts.
 
-To log a saved meal, pass the `product_id`, `amount` and `unit` of its products and the `recipe_id` and `portions` of its recipes to `log_meal`, at most 12 items at a time. Quick items cannot be logged yet. Saved foods have only been tested with synthetic data and [never read live](live.md#reading).
+To log a saved meal, pass the `product_id`, `amount` and `unit` of its products, the `recipe_id` and `portions` of its recipes and the `name` and given `nutrients` of its quick items to `log_meal`, at most 12 items at a time. Saved foods have only been tested with synthetic data and [never read live](live.md#reading).
 
 ## Example meal
 
 Use the demo only with these example IDs. Generate a fresh request UUID for each new intent. The available meals are `breakfast`, `lunch`, `dinner` and `snack`.
 
-Each item is either a product or a recipe.
+Each item is exactly one of three kinds.
 
 | Item | Fields | Limits |
 | --- | --- | --- |
 | Product | `product_id`, `amount`, `unit` | 0.01 to 10000 in the product's base unit, either `g` or `ml`. |
 | Recipe | `recipe_id`, `portions` | 0.01 to 100 portions. |
+| Quick entry | `name`, `kcal`, optional `protein_g`, `carbs_g` and `fat_g` | Name of 1 to 80 characters, 0 to 10000 kcal, 0 to 1000 g of each macro. See [Quick entries](#quick-entries). |
 
-All fields of the chosen kind are required. An item that mixes both kinds or has any other field, even a null one, is refused before a form appears. One form covers all items together.
+All fields of the chosen kind are required unless marked optional. An item that mixes kinds or has any other field, even a null one, is refused before a form appears. One form covers all items together.
 
 ```json
 {
@@ -137,19 +138,32 @@ All fields of the chosen kind are required. An item that mixes both kinds or has
   "meal": "snack",
   "items": [
     {"product_id": "00000000-0000-4000-8000-000000000001", "amount": 150, "unit": "g"},
-    {"recipe_id": "00000000-0000-4000-8000-000000000201", "portions": 0.5}
+    {"recipe_id": "00000000-0000-4000-8000-000000000201", "portions": 0.5},
+    {"name": "Slice of cake", "kcal": 250, "fat_g": 12.5}
   ]
 }
 ```
 
-The form shows the exact quantities that will be sent.
+The form shows the exact quantities and values that will be sent. The last line is a rounded total.
 
 ```text
 • 150 g — Skyr Natur
 • 0.5 recipe portions — Bean chili
+• 250 kcal quick entry, protein not given, 12.5 g fat — Slice of cake
+554 kcal · 27.5 g protein (incomplete)
 ```
 
-Logging recipes has only been tested with synthetic data and [never tried live](live.md#writing).
+Logging recipes and quick entries has only been tested with synthetic data and [never tried live](live.md#writing).
+
+## Quick entries
+
+Use a quick entry for food without a matching product, such as a restaurant meal. The values belong to the whole entry, not to 100 g. An assistant that estimates them should say so before calling `log_meal`, because the form cannot tell where they come from.
+
+Leave out a macro that is unknown, or set it to null. It is then not sent, not even as zero. Without `protein_g` the form says `protein not given` and marks the protein total as incomplete. Missing carbs or fat are simply not listed.
+
+Letters, digits, spaces and the characters `.,%()-/+&’'` are kept in the name. Everything else is removed, including line breaks, control characters and emoji, and so are spaces at both ends. The form, YAZIO and the journal all get this cleaned name. If nothing is left of it, the item is refused. The limit of 80 characters applies before cleaning, and longer names are refused instead of cut off. A retry uses the original arguments.
+
+After sending, only the name, meal, time and the values that were sent are compared. YAZIO may add macros without affecting the receipt or undo. Undoing quick entries requests no product or recipe.
 
 ## Duplicate notice
 
@@ -160,13 +174,13 @@ Already logged for this date and meal: 200 ml — Milk 1.5%
 Already logged for this date and meal: 0.5 recipe portions — Bean chili
 ```
 
-The notice never blocks the addition. It ignores quick entries and recipe rows that cannot be read, and it reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. The same applies to a meal with recipes if YAZIO leaves out one of its lists. Replays and undo have no notice.
+The notice never blocks the addition. It ignores quick entries, even with the same name, and recipe rows that cannot be read. It reflects the diary when the form was created. If the read fails, the call returns `DIARY_ERROR` without a form or a write. The same applies to a meal with recipes or quick entries if YAZIO leaves out one of its lists. Replays and undo have no notice.
 
 ## Unreadable rows
 
 A recipe or quick entry that you did not log with Butler may be unreadable without blocking `log_meal` or `undo`. If a row with the ID of one of Butler's own entries cannot be read, whatever its kind, Butler reports an error or an unconfirmed status. It never concludes that the entry is gone. A row without a valid ID cannot be matched to anything and is ignored. An unreadable product row still fails the whole read.
 
-Butler writes every entry at midnight. If one of its recipes is found at another time of day, it counts as changed, like one with other portions. The call then returns `JOURNAL_ERROR`, and nothing is confirmed or removed. The time of products is not compared.
+Butler writes every entry at midnight. If one of its recipes or quick entries is found at another time of day, it counts as changed, like a recipe with other portions or a quick entry with another name or without a value that was sent. The call then returns `JOURNAL_ERROR`, and nothing is confirmed or removed. The time of products is not compared.
 
 ## Errors
 
@@ -177,7 +191,7 @@ Failed calls return a `code` and usually a `message`. Uncertain writes return a 
 | `NOT_CONFIRMED` | The form was declined, expired or could not be answered. This attempt changed nothing. |
 | `FORM_REQUIRED` | The client does not support form elicitation. This attempt changed nothing. |
 | `DIARY_ERROR` | The diary, a product or a recipe could not be read. From `log_meal` or `undo`, this attempt changed nothing. |
-| `INVALID_MEAL` | Use 1 to 12 items. Products need their base unit and an amount from 0.01 to 10000, recipes 0.01 to 100 portions. |
+| `INVALID_MEAL` | Use 1 to 12 items. Products need their base unit and an amount from 0.01 to 10000, recipes 0.01 to 100 portions. For quick entries see [their limits](#example-meal). |
 | `INVALID_PERIOD` | See [Period review](#period-review). |
 | `INVALID_QUERY` | The search text is empty or longer than 256 bytes. |
 | `JOURNAL_ERROR` | The message gives the reason, such as an unknown or reused request ID or an entry changed in the app. If it says that the outcome may be unknown, inspect the diary before any further change. |

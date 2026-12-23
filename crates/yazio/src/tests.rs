@@ -48,6 +48,17 @@ fn recipe_item(portions: f64) -> Item {
     }
 }
 
+fn quick_item(name: &str, kcal: f64, macros: [Option<f64>; 3]) -> Item {
+    let [protein_g, carbs_g, fat_g] = macros;
+    Item::Quick {
+        name: name.into(),
+        kcal,
+        protein_g,
+        carbs_g,
+        fat_g,
+    }
+}
+
 fn client(server: &MockServer) -> Yazio {
     Yazio::with_base_url(
         &server.uri(),
@@ -965,11 +976,15 @@ async fn recipes_at_another_time_than_written_are_marked() {
 async fn unreadable_recipes_and_quick_entries_are_listed_by_id() {
     let mut own = entry(ENTRY.as_u128());
     let foreign = [entry(1), entry(2)];
-    let quick = eaten(json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}}));
     let changed = |field: &str, value: Value| {
         let mut row = eaten_recipe(1.5);
         row[field] = value;
         items(json!([]), json!([row]), json!([]))
+    };
+    let quick = |field: &str, value: Value| {
+        let mut row = eaten(json!({"name": "Cake", "nutrients": {"energy.energy": 250.0}}));
+        row[field] = value;
+        items(json!([]), json!([]), json!([row]))
     };
     for body in [
         changed("date", json!("2026-12-18 00:00:00")),
@@ -980,7 +995,14 @@ async fn unreadable_recipes_and_quick_entries_are_listed_by_id() {
         changed("portion_count", Value::Null),
         changed("recipe_id", json!("not-a-uuid")),
         items(json!([]), json!([{"id": ENTRY}]), json!([])),
-        items(json!([]), json!([]), json!([quick])),
+        quick("date", json!("2026-12-18 00:00:00")),
+        quick("date", Value::Null),
+        quick("daytime", json!("brunch")),
+        quick("name", Value::Null),
+        quick("name", json!(7)),
+        quick("nutrients", Value::Null),
+        quick("nutrients", json!({"nutrient.protein": 1.0})),
+        quick("nutrients", json!({"energy.energy": "250"})),
         items(json!([]), json!([]), json!([{"id": ENTRY}])),
     ] {
         let (server, yazio) = signed_in().await;
@@ -990,7 +1012,11 @@ async fn unreadable_recipes_and_quick_entries_are_listed_by_id() {
         assert_eq!(entries.other_ids, [ENTRY], "{body}");
         assert!(entries.complete);
         assert_eq!(entries.verify(&foreign), Ok(()));
-        for item in [product_item(150.0), recipe_item(1.5)] {
+        for item in [
+            product_item(150.0),
+            recipe_item(1.5),
+            quick_item("Cake", 250.0, [None; 3]),
+        ] {
             own.item = item;
             let error = Err(DiaryError::InvalidResponse);
             assert_eq!(entries.verify([&own]), error, "{body}");
@@ -2329,6 +2355,151 @@ async fn a_mixed_meal_is_one_batch_that_reads_back_unchanged() {
 }
 
 #[tokio::test]
+async fn quick_entries_are_sent_with_given_values_only_and_read_back() {
+    let (server, yazio) = signed_in().await;
+    let mut meal = [entry(1), entry(2), entry(3), entry(4)];
+    meal[1].item = recipe_item(0.5);
+    meal[2].item = quick_item("Döner (groß)", 650.25, [Some(0.0), None, Some(31.5)]);
+    meal[3].item = quick_item("Dressing", 0.0, [None; 3]);
+    let quick = |id: u128, name: &str, nutrients: Value| {
+        json!({
+            "id": Uuid::from_u128(id), "date": "2026-12-17 00:00:00", "daytime": "lunch",
+            "name": name, "nutrients": nutrients,
+        })
+    };
+    let body = json!({
+        "products": [{
+            "id": Uuid::from_u128(1), "product_id": PRODUCT, "date": "2026-12-17 00:00:00",
+            "daytime": "lunch", "amount": 150.0, "serving": null, "serving_quantity": null,
+        }],
+        "recipe_portions": [{
+            "id": Uuid::from_u128(2), "recipe_id": RECIPE, "date": "2026-12-17 00:00:00",
+            "daytime": "lunch", "portion_count": 0.5,
+        }],
+        "simple_products": [
+            quick(3, "Döner (groß)", json!({
+                "energy.energy": 650.25, "nutrient.protein": 0.0, "nutrient.fat": 31.5,
+            })),
+            quick(4, "Dressing", json!({"energy.energy": 0.0})),
+        ],
+    });
+    Mock::given(method("POST"))
+        .and(path("/v15/user/consumed-items"))
+        .and(body_json(&body))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_get(&server, "/user/consumed-items", body).await;
+    yazio.add(&meal).await.unwrap();
+    let entries = yazio.entries(date()).await.unwrap();
+    assert_eq!(entries.rows, meal);
+    assert!(entries.other_ids.is_empty() && entries.retimed_ids.is_empty() && entries.complete);
+}
+
+/// Unusable macros count as absent, so they only matter if they were sent.
+#[tokio::test]
+async fn quick_rows_keep_what_is_readable_and_mark_another_time() {
+    let kcal = 250.0;
+    for (nutrients, macros) in [
+        (nutrients(kcal, 1.0, 2.0, 3.0), [1.0, 2.0, 3.0].map(Some)),
+        (json!({"energy.energy": 250}), [None; 3]),
+        (
+            json!({
+                "energy.energy": kcal, "nutrient.protein": null, "nutrient.carb": "2",
+                "nutrient.fat": 3, "nutrient.sugar": 1,
+            }),
+            [None, None, Some(3.0)],
+        ),
+    ] {
+        for (time, retimed) in [("00:00:00", vec![]), ("12:30:00", vec![ENTRY])] {
+            let mut row = eaten(json!({"name": " Cake", "nutrients": nutrients}));
+            row["date"] = json!(format!("2026-12-17 {time}"));
+            let (server, yazio) = signed_in().await;
+            let body = items(json!([]), json!([]), json!([row]));
+            mock_get(&server, "/user/consumed-items", body).await;
+            let entries = yazio.entries(date()).await.unwrap();
+            let expected = Entry {
+                id: ENTRY,
+                // Any difference to the sent name has to stay visible.
+                item: quick_item(" Cake", kcal, macros),
+                meal: Meal::Breakfast,
+                date: date(),
+            };
+            assert_eq!(entries.rows, [expected]);
+            assert_eq!(entries.retimed_ids, retimed);
+            assert!(entries.other_ids.is_empty() && entries.complete);
+        }
+    }
+}
+
+/// Values by position are an unknown format, even if they would match what was sent.
+#[tokio::test]
+async fn quick_rows_with_nutrients_in_an_array_are_unreadable() {
+    let own = Entry {
+        item: quick_item("Cake", 250.0, [None; 3]),
+        meal: Meal::Breakfast,
+        ..entry(ENTRY.as_u128())
+    };
+    let foreign = Uuid::from_u128(1);
+    let row = |id: Uuid, nutrients: Value| {
+        let mut row = eaten(json!({"name": "Cake", "nutrients": nutrients}));
+        row["id"] = json!(id);
+        row["date"] = json!("2026-12-17 00:00:00");
+        row
+    };
+    for array in [
+        json!([250, null, null, null]),
+        json!([250.0, 1.0, 2.0, 3.0]),
+        json!([250]),
+        json!([{"energy.energy": 250.0}]),
+        json!([]),
+    ] {
+        let (server, yazio) = signed_in().await;
+        let body = items(json!([]), json!([]), json!([row(ENTRY, array.clone())]));
+        mock_get(&server, "/user/consumed-items", body).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        assert_eq!(entries.rows, [], "{array}");
+        assert_eq!(entries.other_ids, [ENTRY], "{array}");
+        assert_eq!(entries.verify([&own]), Err(DiaryError::InvalidResponse));
+
+        // The same row of someone else hides nothing.
+        let (server, yazio) = signed_in().await;
+        let readable = row(ENTRY, json!({"energy.energy": 250.0}));
+        let rows = json!([row(foreign, array.clone()), readable]);
+        let body = items(json!([]), json!([]), rows);
+        mock_get(&server, "/user/consumed-items", body).await;
+        let entries = yazio.entries(date()).await.unwrap();
+        assert_eq!(entries.rows, std::slice::from_ref(&own), "{array}");
+        assert_eq!(entries.other_ids, [foreign], "{array}");
+        assert_eq!(entries.verify([&own]), Ok(()));
+    }
+}
+
+/// A 2xx reply proves nothing. Reading shows which part of a meal arrived.
+#[tokio::test]
+async fn a_partly_stored_meal_reads_back_without_the_missing_quick_entry() {
+    let (server, yazio) = signed_in().await;
+    let mut meal = [entry(1), entry(2)];
+    meal[1].item = quick_item("Cake", 250.0, [None; 3]);
+    Mock::given(method("POST"))
+        .and(path("/v15/user/consumed-items"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut product = eaten_product(150.0);
+    product["id"] = json!(meal[0].id);
+    product["daytime"] = json!("lunch");
+    let body = items(json!([product]), json!([]), json!([]));
+    mock_get(&server, "/user/consumed-items", body).await;
+    yazio.add(&meal).await.unwrap();
+    let entries = yazio.entries(date()).await.unwrap();
+    assert_eq!(entries.rows, meal[..1]);
+    assert_eq!(entries.verify(&meal), Ok(()));
+}
+
+#[tokio::test]
 async fn remove_sends_one_batch() {
     let (server, yazio) = signed_in().await;
     let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
@@ -2364,13 +2535,17 @@ async fn invalid_input_never_reaches_the_network() {
             recipe_id: Uuid::nil(),
             portions: 1.0,
         },
-        Item::Quick {
-            name: "Cake".into(),
-            kcal: 250.0,
-            protein_g: None,
-            carbs_g: None,
-            fat_g: None,
-        },
+        quick_item("", 250.0, [None; 3]),
+        quick_item(" ", 250.0, [None; 3]),
+        quick_item("Cake\n", 250.0, [None; 3]),
+        quick_item("\u{202e}Cake", 250.0, [None; 3]),
+        quick_item(&"a".repeat(81), 250.0, [None; 3]),
+        quick_item("Cake", -1.0, [None; 3]),
+        quick_item("Cake", 10000.01, [None; 3]),
+        quick_item("Cake", f64::NAN, [None; 3]),
+        quick_item("Cake", 250.0, [Some(-1.0), None, None]),
+        quick_item("Cake", 250.0, [None, Some(1000.01), None]),
+        quick_item("Cake", 250.0, [None, None, Some(f64::NAN)]),
     ] {
         let entries = [entry(1), Entry { item, ..entry(2) }];
         assert_eq!(yazio.add(&entries).await, Err(DiaryError::Rejected));
@@ -2424,7 +2599,9 @@ async fn failed_writes_are_sent_exactly_once() {
         let (server, yazio) = signed_in().await;
         mock_status(&server, "POST", status, 1).await;
         mock_status(&server, "DELETE", status, 1).await;
-        assert_eq!(yazio.add(&[entry(1)]).await, Err(error), "add {status}");
+        let mut meal = [entry(1), entry(2)];
+        meal[1].item = quick_item("Cake", 250.0, [None; 3]);
+        assert_eq!(yazio.add(&meal).await, Err(error), "add {status}");
         assert_eq!(yazio.remove(&[ENTRY]).await, Err(error), "remove {status}");
     }
 }
