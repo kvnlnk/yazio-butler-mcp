@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use butler_core::{
     Day, DayTotals, Diary, DiaryError, Entry, Meal, Product, Weighing,
+    exercise::Exercises,
     intake::Intakes,
     recent::{MAX_ENTRIES, RecentFoods, rank},
 };
@@ -30,6 +31,7 @@ const CONSUMED_ITEMS: &str = "/user/consumed-items";
 const LATEST_ITEMS: &str = "/user/consumed-items/latest";
 const NUTRIENTS_DAILY: &str = "/user/consumed-items/nutrients-daily";
 const WEIGHT: &str = "/user/bodyvalues/weight";
+const EXERCISES: &str = "/user/exercises";
 
 /// Fixed search parameter, not the user's profile. The public yazio-mcp client defaults to it, and
 /// YAZIO may refuse searches without it.
@@ -160,6 +162,13 @@ impl Diary for Yazio {
         Loader::new(&self.http, &mut Cache::default())
             .intakes(date)
             .await
+    }
+
+    /// Uses an endpoint known only from the public yazio-mcp client, never verified live.
+    async fn exercises(&self, date: Date) -> Result<Exercises, DiaryError> {
+        let query = [("date", date_query(date)?)];
+        let exercises: wire::Exercises = self.http.get(EXERCISES, &query).await?;
+        exercises.into_exercises()
     }
 
     /// Uses an endpoint known only from the public yazio-mcp client, never verified live. Product

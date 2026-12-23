@@ -2,6 +2,7 @@
 use crate::journal::{Journal, JournalError, Receipt, Status};
 use butler_core::{
     Day, Diary, DiaryError, Meal, Nutrition, Product,
+    exercise::Exercises,
     intake::Intake,
     period::{self, Period, PeriodError},
     preview::{self, Portion, PreviewError},
@@ -41,6 +42,9 @@ struct DayQuery {
     /// Also list each food.
     #[serde(default)]
     include_entries: bool,
+    /// Also list training and steps.
+    #[serde(default)]
+    include_exercises: bool,
 }
 /// Local YYYY-MM-DD dates, both inclusive.
 #[derive(Deserialize, JsonSchema)]
@@ -94,6 +98,9 @@ struct Summary {
     /// Never sum these. Use consumed.
     #[serde(skip_serializing_if = "Option::is_none")]
     entries: Option<Vec<Intake>>,
+    /// Never offset these against consumed or remaining.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exercises: Option<Exercises>,
 }
 impl From<Day> for Summary {
     fn from(day: Day) -> Self {
@@ -109,6 +116,7 @@ impl From<Day> for Summary {
             remaining,
             entries_complete: None,
             entries: None,
+            exercises: None,
         }
     }
 }
@@ -287,6 +295,9 @@ impl Butler {
             summary.entries_complete = Some(intakes.complete);
             summary.entries = Some(intakes.entries);
         }
+        if q.include_exercises {
+            summary.exercises = Some(self.diary.exercises(date).await?);
+        }
         Ok(summary)
     }
 
@@ -395,14 +406,24 @@ impl ServerHandler for Butler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use butler_core::{DayTotals, Entry, Unit, Weighing, intake::Intakes};
+    use butler_core::{
+        DayTotals, Entry, Unit, Weighing,
+        exercise::{Activity, Exercise},
+        intake::Intakes,
+    };
     use rmcp::ServiceExt;
     use serde_json::Value;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-    /// Totals work, but listing entries fails to authenticate.
-    struct TotalsOnly;
+    /// Totals work, but listing entries fails to authenticate and exercises are unavailable.
+    #[derive(Default)]
+    struct TotalsOnly {
+        exercise_reads: AtomicUsize,
+    }
 
     #[async_trait::async_trait]
     impl Diary for TotalsOnly {
@@ -432,6 +453,10 @@ mod tests {
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
             Err(DiaryError::Authentication)
         }
+        async fn exercises(&self, _: Date) -> Result<Exercises, DiaryError> {
+            self.exercise_reads.fetch_add(1, SeqCst);
+            Err(DiaryError::Unavailable)
+        }
         async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
             Err(DiaryError::Unavailable)
         }
@@ -445,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn day_reads_entries_only_on_request_and_reports_their_errors() {
-        let server = Butler::new(Arc::new(TotalsOnly), None, TimeZone::UTC, true);
+        let server = Butler::new(Arc::new(TotalsOnly::default()), None, TimeZone::UTC, true);
         let day = async |args| {
             let query = serde_json::from_value(args).unwrap();
             server.day(Parameters(query)).await
@@ -472,8 +497,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn day_reads_exercises_once_only_on_request_and_reports_their_errors() {
+        let diary = Arc::new(TotalsOnly::default());
+        let server = Butler::new(diary.clone(), None, TimeZone::UTC, true);
+        for (args, reads, failed) in [
+            (json!({}), 0, false),
+            (json!({"include_exercises": false}), 0, false),
+            (json!({"include_exercises": true}), 1, true),
+        ] {
+            let query = serde_json::from_value(args).unwrap();
+            let result = server.day(Parameters(query)).await;
+            assert_eq!(diary.exercise_reads.load(SeqCst), reads);
+            assert_eq!(result.is_error, Some(failed));
+            if failed {
+                assert_eq!(
+                    result.structured_content,
+                    Some(json!({"code": "DIARY_ERROR", "message": "diary unavailable"}))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exercises_never_change_consumed_goal_or_remaining() {
+        let nutrition = |kcal| Nutrition {
+            kcal,
+            ..Default::default()
+        };
+        let mut summary = Summary::from(Day {
+            date: january(14),
+            consumed: nutrition(1500.0),
+            goal: Some(nutrition(2000.0)),
+            water_ml: None,
+        });
+        let before = serde_json::to_value(&summary).unwrap();
+        assert_eq!(before["remaining"]["kcal"], 500.0);
+        summary.exercises = Some(Exercises {
+            trainings: vec![Exercise {
+                name: "Running".into(),
+                minutes: 60.0,
+                kcal: 700.0,
+            }],
+            activity: Some(Activity {
+                steps: Some(9000),
+                kcal: Some(300.0),
+            }),
+        });
+        let mut after = serde_json::to_value(&summary).unwrap();
+        assert!(after.as_object_mut().unwrap().remove("exercises").is_some());
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
     async fn recent_foods_report_diary_errors() {
-        let server = Butler::new(Arc::new(TotalsOnly), None, TimeZone::UTC, true);
+        let server = Butler::new(Arc::new(TotalsOnly::default()), None, TimeZone::UTC, true);
         let query = serde_json::from_value(json!({"meal": "dinner"})).unwrap();
         let failed = server.recent_foods(Parameters(query)).await;
         assert_eq!(failed.is_error, Some(true));
@@ -553,6 +630,9 @@ mod tests {
             Ok(stored.iter().filter(|e| e.date == date).cloned().collect())
         }
         async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+            unreachable!()
+        }
+        async fn exercises(&self, _: Date) -> Result<Exercises, DiaryError> {
             unreachable!()
         }
         async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {

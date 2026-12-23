@@ -41,6 +41,9 @@ A checked item has passed on that one account, except for the client items, whic
 - [ ] Call `period` with `include_weight`. Confirm that the weight endpoint answers, that its dates have the form `YYYY-MM-DD HH:MM:SS` in local time and that values are in kilograms even if the app shows another unit.
 - [ ] Compare `weight` with the app for a day with several measurements, for measurements on `start` and `end`, for a single measured day and for a range without any. Check that nothing outside the range is returned.
 - [x] Call `day` with `include_entries` for a product, a recipe with a fractional portion and a quick entry with only calories. Check that `entries_complete` is true and that totals count the quick entry once.
+- [ ] Call `day` with `include_exercises` on a day with a regular training, a custom training and steps. Confirm that the endpoint answers with both lists and compare names, calories and steps with the app. Repeat on a day without any of them.
+- [ ] Find out the unit of a training's `duration` when reading. Compare `minutes` with the app for a short and a long training.
+- [ ] Find out whether training and activity change the daily goal. Compare `goal` and `remaining` before and after adding a training in the app. Check whether the activity calories include trainings.
 - [ ] Compare the names, amounts, portions and nutrients of single entries with the app.
 - [ ] Compare the nutrients of a recipe, including their per-portion basis, with an independent source such as its label.
 - [x] Call `recent_foods` without a `meal` and with each of the four. Compare sampled product IDs, last amounts and dates with `day`. Check that recipes and quick entries are left out.

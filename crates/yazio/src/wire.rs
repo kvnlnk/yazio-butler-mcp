@@ -1,5 +1,5 @@
 //! YAZIO's JSON shapes and their validated conversion to diary types.
-use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit, Weighing};
+use butler_core::{Day, DayTotals, DiaryError, Entry, Meal, Nutrition, Unit, Weighing, exercise};
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +13,9 @@ pub const DATE_TIME: &str = "%Y-%m-%d %H:%M:%S";
 /// liquids and sloppy user-made products, while values that are really per 100 g still stand out.
 pub const MAX_KCAL_PER_UNIT: f64 = 20.0;
 pub const MAX_MACRO_PER_UNIT: f64 = 2.0;
+
+/// One day. A longer training suggests that the duration is not in minutes.
+const MAX_TRAINING_MINUTES: f64 = 24.0 * 60.0;
 
 #[derive(Deserialize)]
 struct Nutrients {
@@ -100,7 +103,7 @@ impl DailySummary {
             date,
             consumed,
             goal: self.goals.map(|goals| goals.totals()).transpose()?,
-            water_ml: self.water_intake.map(whole_millilitres).transpose()?,
+            water_ml: self.water_intake.map(whole_number).transpose()?,
         })
     }
 }
@@ -151,7 +154,69 @@ impl Weight {
     }
 }
 
-fn whole_millilitres(value: f64) -> Result<u32, DiaryError> {
+/// Both lists are required, because a missing one could hide trainings.
+#[derive(Deserialize)]
+pub struct Exercises {
+    training: Vec<Training>,
+    custom_training: Vec<Training>,
+    activity: Option<Activity>,
+}
+
+#[derive(Deserialize)]
+struct Training {
+    name: String,
+    /// Minutes when written by the public yazio-mcp client. The unit in responses is unverified.
+    duration: f64,
+    energy: f64,
+}
+
+#[derive(Deserialize)]
+struct Activity {
+    steps: Option<f64>,
+    energy: Option<f64>,
+}
+
+impl Exercises {
+    pub fn into_exercises(self) -> Result<exercise::Exercises, DiaryError> {
+        let trainings = self
+            .training
+            .into_iter()
+            .chain(self.custom_training)
+            .map(Training::into_exercise)
+            .collect::<Result<_, _>>()?;
+        let activity = match self.activity {
+            Some(Activity { steps, energy }) if steps.is_some() || energy.is_some() => {
+                check(energy.is_none_or(is_energy))?;
+                Some(exercise::Activity {
+                    steps: steps.map(whole_number).transpose()?,
+                    kcal: energy,
+                })
+            }
+            _ => None,
+        };
+        Ok(exercise::Exercises {
+            trainings,
+            activity,
+        })
+    }
+}
+
+impl Training {
+    fn into_exercise(self) -> Result<exercise::Exercise, DiaryError> {
+        check((0.0..=MAX_TRAINING_MINUTES).contains(&self.duration) && is_energy(self.energy))?;
+        Ok(exercise::Exercise {
+            name: non_blank(&self.name).ok_or(DiaryError::InvalidResponse)?,
+            minutes: self.duration,
+            kcal: self.energy,
+        })
+    }
+}
+
+fn is_energy(kcal: f64) -> bool {
+    kcal.is_finite() && kcal >= 0.0
+}
+
+fn whole_number(value: f64) -> Result<u32, DiaryError> {
     check((0.0..=f64::from(u32::MAX)).contains(&value))?;
     Ok(value.round() as u32)
 }

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use jiff::{ToSpan, civil::Date};
 use uuid::Uuid;
 
+use crate::exercise::{Activity, Exercise, Exercises};
 use crate::intake::{Intake, Intakes};
 use crate::recent::{Logged, RecentFood, RecentFoods, rank};
 use crate::{Day, DayTotals, Diary, DiaryError, Entry, Meal, Nutrition, Product, Unit, Weighing};
@@ -40,14 +41,28 @@ const SAMPLE: [(i64, Meal, Uuid, f64); 10] = [
 /// Days before today, hour and kilograms. Two are on one day, and the order is mixed on purpose.
 const WEIGHTS: [(i64, i8, f64); 4] = [(1, 7, 79.75), (4, 20, 81.0), (4, 7, 80.25), (6, 7, 80.5)];
 
+/// Days before today, name, minutes and kcal.
+const TRAININGS: [(i64, &str, f64, f64); 3] = [
+    (0, "Cycling", 30.0, 240.0),
+    (0, "Gardening", 45.0, 180.0),
+    (1, "Running", 40.0, 420.0),
+];
+
+/// Recorded today only.
+const ACTIVITY: Activity = Activity {
+    steps: Some(6500),
+    kcal: Some(210.0),
+};
+
 struct Food {
     product: Product,
     aliases: &'static str,
 }
 
-/// In-memory [`Diary`] with a small catalogue, one breakfast on `today`, a few earlier meals and
-/// some weight measurements.
+/// In-memory [`Diary`] with a small catalogue, one breakfast on `today`, a few earlier meals, some
+/// weight measurements and a little exercise.
 pub struct Demo {
+    today: Date,
     foods: Vec<Food>,
     entries: Mutex<Vec<Entry>>,
     weighings: Vec<Weighing>,
@@ -78,6 +93,7 @@ impl Demo {
             })
             .collect();
         Self {
+            today,
             foods: catalogue(),
             entries: Mutex::new(entries),
             weighings,
@@ -180,6 +196,26 @@ impl Diary for Demo {
         Ok(Intakes {
             complete: true,
             entries,
+        })
+    }
+
+    async fn exercises(&self, date: Date) -> Result<Exercises, DiaryError> {
+        let is_date = |days_ago: i64| {
+            let day = self.today.checked_sub(days_ago.days());
+            day.is_ok_and(|day| day == date)
+        };
+        let trainings = TRAININGS
+            .into_iter()
+            .filter(|(days_ago, ..)| is_date(*days_ago))
+            .map(|(_, name, minutes, kcal)| Exercise {
+                name: name.to_owned(),
+                minutes,
+                kcal,
+            })
+            .collect();
+        Ok(Exercises {
+            trainings,
+            activity: (date == self.today).then_some(ACTIVITY),
         })
     }
 

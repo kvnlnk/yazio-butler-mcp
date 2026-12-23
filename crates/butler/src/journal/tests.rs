@@ -4,7 +4,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use butler_core::{Day, DayTotals, Meal, Product, Weighing, intake::Intakes, recent::RecentFoods};
+use butler_core::{
+    Day, DayTotals, Meal, Product, Weighing, exercise::Exercises, intake::Intakes,
+    recent::RecentFoods,
+};
 use jiff::civil::Date;
 use tempfile::TempDir;
 
@@ -102,6 +105,9 @@ impl Diary for Fake {
             .collect())
     }
     async fn intakes(&self, _: Date) -> Result<Intakes, DiaryError> {
+        unreachable!()
+    }
+    async fn exercises(&self, _: Date) -> Result<Exercises, DiaryError> {
         unreachable!()
     }
     async fn recent_foods(&self, _: Option<Meal>) -> Result<RecentFoods, DiaryError> {
